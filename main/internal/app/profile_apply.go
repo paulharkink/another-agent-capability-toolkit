@@ -1502,6 +1502,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	values = activeInputValues(p.Inputs, values, activeGroups)
 	stages := map[string]string{}
 	pluginStages := map[string]string{}
+	pluginDefinitions := map[string]catalog.Plugin{}
 	out.Step = "generate"
 	reportOperationStep(ctx, out.Step)
 	packManifest := s.Source.ManifestPath
@@ -1538,7 +1539,30 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			if e != nil {
 				return out, e
 			}
+			definition := plugin
+			if plugin.Build != nil {
+				result, buildErr := renderer.Generator.BuildPlugin(ctx, p, plugin, values, pr, stage, s.Store.Root())
+				if buildErr != nil {
+					os.RemoveAll(stage)
+					return out, fmt.Errorf("build plugin %s: %w", plugin.Name, buildErr)
+				}
+				reference, ok := result["reference"].(string)
+				if !ok || !filepath.IsAbs(reference) {
+					os.RemoveAll(stage)
+					return out, fmt.Errorf("build plugin %s must return an absolute reference", plugin.Name)
+				}
+				relative, pathErr := filepath.Rel(stage, reference)
+				if pathErr != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+					os.RemoveAll(stage)
+					return out, fmt.Errorf("build plugin %s reference must be inside its staging directory", plugin.Name)
+				}
+				definition.Reference = reference
+				if options, ok := result["options"].(map[string]any); ok {
+					definition.Options = options
+				}
+			}
 			pluginStages[plugin.Name] = stage
+			pluginDefinitions[plugin.Name] = definition
 		}
 	}
 	urls := map[string]string{}
@@ -1951,35 +1975,99 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			}
 			out.Step = "plugin"
 			reportOperationStep(ctx, out.Step)
+			openCodePlugin := a.ID() == "opencode"
+			pluginConfigPath := ""
+			var pluginSnapshot []registrationFile
+			if openCodePlugin {
+				pathProvider, ok := a.(agents.ConfigPathProvider)
+				if !ok {
+					return out, fmt.Errorf("agent %s cannot report its plugin config path", id)
+				}
+				var pathErr error
+				pluginConfigPath, pathErr = pathProvider.PlannedConfigPath(ctx, scope)
+				if pathErr != nil {
+					return out, pathErr
+				}
+				var snapshotErr error
+				pluginSnapshot, snapshotErr = snapshotRegistration(agents.Environment{ID: id, Kind: a.ID(), Home: scope.Home, ConfigPath: pluginConfigPath})
+				if snapshotErr != nil {
+					return out, fmt.Errorf("snapshot plugin config for %s: %w", id, snapshotErr)
+				}
+			}
+			configRestored := true
+			restorePluginConfig := func(cause error) error {
+				if !openCodePlugin {
+					return cause
+				}
+				if restoreErr := restoreRegistration(pluginSnapshot); restoreErr != nil {
+					configRestored = false
+					return fmt.Errorf("%w (restore plugin config: %v)", cause, restoreErr)
+				}
+				return cause
+			}
 			marketplaceConfigured := false
 			var existingPlugin *state.Installation
 			for _, existing := range old {
-				if existing.Key == key && existing.AgentID == id && existing.Component == "plugin-marketplace" && existing.ReleaseID == "aact-"+key.ID()[:12]+"-"+plugin.Name {
+				if existing.Key == key && existing.AgentID == id && (!openCodePlugin || existing.Destination == pluginConfigPath) && existing.Component == "plugin-marketplace" && existing.ReleaseID == "aact-"+key.ID()[:12]+"-"+plugin.Name {
 					marketplaceConfigured = true
 				}
-				if existing.Key == key && existing.AgentID == id && existing.Component == "plugin" && strings.HasPrefix(existing.ReleaseID, plugin.Name+"@") {
+				if existing.Key == key && existing.AgentID == id && (!openCodePlugin || existing.Destination == pluginConfigPath) && existing.Component == "plugin" && strings.HasPrefix(existing.ReleaseID, plugin.Name+"@") {
 					copy := existing
 					existingPlugin = &copy
 					marketplaceConfigured = true
 				}
 			}
-			pluginResult, e := a.(agents.PluginManager).InstallPlugin(ctx, scope, agents.PluginRequest{Key: key, Plugin: plugin, StagedDir: pluginStages[plugin.Name], MarketplaceConfigured: marketplaceConfigured, Existing: existingPlugin})
+			pluginResult, e := a.(agents.PluginManager).InstallPlugin(ctx, scope, agents.PluginRequest{Key: key, Plugin: pluginDefinitions[plugin.Name], StagedDir: pluginStages[plugin.Name], MarketplaceConfigured: marketplaceConfigured, Existing: existingPlugin})
+			for _, effect := range pluginResult.Effects {
+				if recordErr := record(effect); recordErr != nil {
+					return out, restorePluginConfig(recordErr)
+				}
+			}
+			if e != nil {
+				e = restorePluginConfig(e)
+				if configRestored && openCodePlugin {
+					if cleaner, ok := a.(interface {
+						CleanupPluginStage(state.Installation) error
+					}); ok && pluginStages[plugin.Name] != "" {
+						if cleanupErr := cleaner.CleanupPluginStage(state.Installation{Key: key, SourcePath: pluginStages[plugin.Name]}); cleanupErr != nil {
+							return out, fmt.Errorf("%w (could not remove failed plugin staging: %v)", e, cleanupErr)
+						}
+					}
+				}
+				return out, e
+			}
+			if e = record(pluginResult.Installation); e != nil {
+				e = restorePluginConfig(e)
+				if configRestored && openCodePlugin {
+					if cleaner, ok := a.(interface {
+						CleanupPluginStage(state.Installation) error
+					}); ok && pluginStages[plugin.Name] != "" {
+						if cleanupErr := cleaner.CleanupPluginStage(state.Installation{Key: key, SourcePath: pluginStages[plugin.Name]}); cleanupErr != nil {
+							return out, fmt.Errorf("%w (could not remove unrecorded plugin staging: %v)", e, cleanupErr)
+						}
+					}
+				}
+				return out, e
+			}
 			for _, removed := range pluginResult.Removed {
 				out.Changes = append(out.Changes, removed)
+				if removed.Key == pluginResult.Installation.Key && removed.AgentID == pluginResult.Installation.AgentID && removed.Component == pluginResult.Installation.Component && removed.Destination == pluginResult.Installation.Destination {
+					continue
+				}
 				if removeErr := s.removeRegistration(removed); removeErr != nil {
 					return out, removeErr
 				}
 			}
-			for _, effect := range pluginResult.Effects {
-				if recordErr := record(effect); recordErr != nil {
-					return out, recordErr
+			if cleaner, ok := a.(interface {
+				CleanupPluginStage(state.Installation) error
+			}); openCodePlugin && ok {
+				for _, removed := range pluginResult.Removed {
+					if removed.Component == "plugin" {
+						if cleanupErr := cleaner.CleanupPluginStage(removed); cleanupErr != nil {
+							return out, fmt.Errorf("plugin installed but could not clean replaced staging: %w", cleanupErr)
+						}
+					}
 				}
-			}
-			if e != nil {
-				return out, e
-			}
-			if e = record(pluginResult.Installation); e != nil {
-				return out, e
 			}
 		}
 	}
@@ -2013,6 +2101,11 @@ func (s *Service) removeProfileBinding(ctx context.Context, row state.Installati
 		}
 		err = manager.Unregister(ctx, scope, row)
 	case "plugin":
+		manager, ok := a.(agents.PluginManager)
+		if !ok {
+			return errors.New("adapter cannot remove plugin")
+		}
+		err = manager.RemovePlugin(ctx, scope, row)
 	case "plugin-marketplace":
 		scope.ConfigPathOverride = ""
 		manager, ok := a.(agents.PluginManager)

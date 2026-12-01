@@ -45,6 +45,7 @@ aact mcp list|status [--json]             Show MCPs from every Capability Pack
 aact mcp start|stop|logs|prepare|authenticate CAPABILITY --instance NAME [--mcp SERVER]
 aact version [list | upgrade | install VERSION]
 aact instance create CAPABILITY NAME
+aact polyrepo configure --root PATH [--host HOST] | list | peer add|remove
 aact agents | settings                   Show supported agents / configuration
 aact config set-instance-directory PATH  Save a default instance configuration directory
 aact config set-image-source release|local  Select MCP image source
@@ -174,6 +175,9 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if e != nil {
 		fmt.Fprintln(errOut, e)
 		return 1
+	}
+	if len(f.args) > 0 && f.args[0] == "polyrepo" {
+		return polyrepoCommand(ctx, f.args, f, store, out, errOut)
 	}
 	bundle := bundledRoot()
 	var src config.Source

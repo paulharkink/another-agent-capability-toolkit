@@ -360,6 +360,9 @@ func finalizePackage(p Package) (Package, error) {
 		if !strings.Contains(p.Plugins[i].Source, "${") && !filepath.IsAbs(p.Plugins[i].Source) {
 			p.Plugins[i].Source = filepath.Join(p.Dir, p.Plugins[i].Source)
 		}
+		if p.Plugins[i].Build != nil {
+			defaultCommand(p.Plugins[i].Build)
+		}
 	}
 	if p.MCP != nil {
 		for name, c := range p.MCP.Actions {
@@ -422,6 +425,11 @@ func Validate(p Package) error {
 		pluginNames[plugin.Name] = true
 		if plugin.Source == "" {
 			return fmt.Errorf("plugin %s source is required", plugin.Name)
+		}
+		if plugin.Build != nil {
+			if err := validateCommand(*plugin.Build); err != nil {
+				return fmt.Errorf("plugin %s build: %w", plugin.Name, err)
+			}
 		}
 	}
 	if p.MCP != nil && len(p.MCPs) > 0 {

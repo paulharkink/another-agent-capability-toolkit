@@ -7,11 +7,14 @@ Windows, on amd64 and arm64. WSL uses the Linux build and its own state.
 
 The shipped catalog contains cluster-inspector, grafana-inspector,
 azure-inspector, git-provider, find-session, non-interactive-ready-planning,
-git-repo-map, and contribute-capabilities. Docker is required for containerized
-MCPs and find-session.
-The release includes native helpers: system Go, Python, Node.js, npm, jq and
-Make are not needed to install, render, or manage these packages. Agent CLI
-registration requires that agent's installed CLI for Codex and Copilot CLI.
+git-repo-map, polyrepo-coordinator, and contribute-capabilities. Docker is
+required for containerized MCPs and find-session.
+The release includes native helpers, so Go, Python, Node.js, npm, jq and Make
+are not needed to install, render, or manage the bundled packages. Building the
+Polyrepo Coordinator plugin is an exception: its first install needs Bun and a
+Git connection to fetch its pinned Courier source, unless a local Courier
+checkout is supplied. Agent CLI registration requires that agent's installed
+CLI for Codex and Copilot CLI.
 
 ## Install a published release
 
@@ -45,6 +48,8 @@ aact version install 0.7.0
 aact catalog --json
 aact agents
 aact settings
+aact polyrepo configure --root "$HOME/projects" --worktree-root "$HOME/courier-worktrees"
+aact polyrepo list
 ```
 
 The same manager commands work in PowerShell:
@@ -58,6 +63,8 @@ aact version install 0.7.0
 aact catalog --json
 aact agents
 aact settings
+aact polyrepo configure --root "$env:USERPROFILE\projects" --worktree-root "$env:USERPROFILE\courier-worktrees"
+aact polyrepo list
 ```
 
 `aact version` and `aact --version` print the installed build version. Version
