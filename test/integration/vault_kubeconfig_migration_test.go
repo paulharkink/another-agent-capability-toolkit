@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 func runVaultMigration(t *testing.T, root, vaultPath, password string) error {
@@ -28,7 +28,7 @@ func TestVaultMigrationMovesManagedKubeconfigToProtectedTargetField(t *testing.T
 	root := t.TempDir()
 	vaultPath := filepath.Join(root, "fixture.kdbx")
 	password := "fixture-vault-password"
-	secrets, err := vault.Open(vaultPath, []byte(password))
+	secrets, err := vaultfixture.Open(vaultPath, []byte(password))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestVaultMigrationPreflightsConflictingManagedKubeconfigs(t *testing.T) {
 	root := t.TempDir()
 	vaultPath := filepath.Join(root, "fixture.kdbx")
 	password := "fixture-vault-password"
-	secrets, err := vault.Open(vaultPath, []byte(password))
+	secrets, err := vaultfixture.Open(vaultPath, []byte(password))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestVaultMigrationPreflightsCollisionWithOrdinaryInput(t *testing.T) {
 	root := t.TempDir()
 	vaultPath := filepath.Join(root, "fixture.kdbx")
 	password := "fixture-vault-password"
-	secrets, err := vault.Open(vaultPath, []byte(password))
+	secrets, err := vaultfixture.Open(vaultPath, []byte(password))
 	if err != nil {
 		t.Fatal(err)
 	}

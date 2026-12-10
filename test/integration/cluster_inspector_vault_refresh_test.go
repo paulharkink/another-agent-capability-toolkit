@@ -11,10 +11,11 @@ import (
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 func TestClusterInspectorCredentialRefreshPreservesManagedTargetFields(t *testing.T) {
-	store, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	store, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestClusterInspectorCredentialRefreshPreservesManagedTargetFields(t *testin
 }
 
 func TestClusterInspectorOpenShiftRefreshRequiresApprovedPassword(t *testing.T) {
-	store, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	store, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}

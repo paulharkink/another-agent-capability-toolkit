@@ -21,6 +21,7 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 type polyrepoCapabilityRuntime struct {
@@ -89,7 +90,7 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secretStore, err := vault.Open(filepath.Join(root, "vault.kdbx"), []byte("fixture-vault-password"))
+	secretStore, err := vaultfixture.Open(filepath.Join(root, "vault.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}

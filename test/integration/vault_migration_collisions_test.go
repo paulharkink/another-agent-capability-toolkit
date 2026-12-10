@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 func TestVaultMigrationRejectsCollidingOldInstancesBeforeAnyWrites(t *testing.T) {
@@ -26,7 +26,7 @@ func TestVaultMigrationRejectsCollidingOldInstancesBeforeAnyWrites(t *testing.T)
 			root := t.TempDir()
 			vaultPath := filepath.Join(root, "fixture.kdbx")
 			master := "fixture-vault-password"
-			secret, err := vault.Open(vaultPath, []byte(master))
+			secret, err := vaultfixture.Open(vaultPath, []byte(master))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +109,7 @@ func TestVaultMigrationPreflightsEveryRecordBeforeWrites(t *testing.T) {
 			root := t.TempDir()
 			vaultPath := filepath.Join(root, "fixture.kdbx")
 			master := "fixture-vault-password"
-			secret, err := vault.Open(vaultPath, []byte(master))
+			secret, err := vaultfixture.Open(vaultPath, []byte(master))
 			if err != nil {
 				t.Fatal(err)
 			}

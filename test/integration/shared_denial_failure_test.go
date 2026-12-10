@@ -20,6 +20,7 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/tui"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 type failSharedSaveVault struct {
@@ -49,7 +50,7 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +182,7 @@ vault_path='clusters/${target}/password'
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
