@@ -4,6 +4,7 @@ project_name: aact
 before:
   hooks:
     - ./scripts/build-vault-handoff-helpers.sh
+    - ./scripts/approval/build-release-helpers.sh
 
 builds:
   - id: aact
@@ -99,6 +100,7 @@ archives:
     strip_binary_directory: false
     files:
       - README.md
+      - docs/approval.md
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - install.sh
@@ -106,6 +108,8 @@ archives:
       - packages/**
       - main/packages/git-provider/mcp/**
       - scripts/keyring/**
+      - scripts/approval/README.md
+      - scripts/approval/org.aact.approval.policy.in
       - images/browser-authentication-helper/Dockerfile
       - images/browser-authentication-helper/README.md
       - images/browser-authentication-helper/*.py
@@ -113,6 +117,12 @@ archives:
       - images/browser-authentication-helper/requirements.txt
       - images/browser-authentication-helper/browser-authentication-helper
       - images/browser-authentication-helper/custom_startup.sh
+      - src: build/approval/{{ .Os }}*/aact-approval-prompt
+        dst: bin
+        strip_parent: true
+      - src: build/approval/approval-linux-*
+        dst: dist/helpers
+        strip_parent: true
       - src: build/vault-handoff-helpers/aact-vault-handoff-linux-*
         dst: dist/helpers
         strip_parent: true

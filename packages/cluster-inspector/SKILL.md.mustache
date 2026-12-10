@@ -1,6 +1,6 @@
 ---
 name: cluster-inspector
-description: Use when read-only Kubernetes or Tekton inspection is needed and the configured Cluster Inspector MCP tools are available in the current session.
+description: Use for Kubernetes or Tekton inspection and approval-gated native cluster commands when Cluster Inspector MCP tools are available.
 version: 1.0.0
 ---
 
@@ -14,7 +14,7 @@ Use Cluster Inspector MCP for read-only Kubernetes inspection and, when enabled 
 - When using Cluster Inspector, discover its targets registered in the current client at runtime. Match an explicitly named target; otherwise select the sole applicable target automatically. If several targets could apply, ask which one to inspect. Do not use a saved list of target names.
 - For namespaced MCP inspection, require the user to name a namespace; never derive it from the repository. For a CLI fallback, follow that tool's configured context and ask only if the namespace remains ambiguous.
 - Use `api_resources`, `get_resource`, `list_resources`, `describe_resource`, `get_logs`, `get_events`, metrics, and explain tools as needed. Kubernetes RBAC determines what succeeds.
-- Do not suggest or invoke mutations, arbitrary commands, exec, attach, proxying, or port-forwarding.
+- Use a dedicated read-only tool whenever it can complete the task. When it cannot, use `run_command` for the native `kubectl` or `oc` command the user requested. Pass the canonical subcommand and the exact argument array, with global flags in `args`. Every call prompts for user approval, including reads. Interactive terminal input is unimplemented. Use AACT to manage login and logout.
 - If the MCP authentication fails or the server is disconnected, report that it is unavailable and use another permitted read-only method if one is available; otherwise ask for the required access.
 - Tekton tools use the same selected cluster target and authentication as the Kubernetes tools. Use the configured Tekton default namespace unless the user names another namespace. Do not look for a separate Tekton Inspector registration or ask the user to authenticate a second time.
 

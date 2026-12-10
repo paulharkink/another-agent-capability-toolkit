@@ -17,23 +17,25 @@ import (
 )
 
 type ActionRequest struct {
-	ProtocolVersion int             `json:"protocol_version"`
-	Action          string          `json:"action"`
-	Target          config.Target   `json:"target,omitzero"`
-	Instance        config.Instance `json:"instance"`
-	Inputs          map[string]any  `json:"inputs"`
-	PackageDir      string          `json:"package_dir"`
-	StateDir        string          `json:"state_dir"`
-	Interactive     bool            `json:"interactive"`
-	ImageSource     string          `json:"image_source,omitempty"`
-	ReleaseImage    string          `json:"release_image,omitempty"`
+	ProtocolVersion   int             `json:"protocol_version"`
+	Action            string          `json:"action"`
+	Target            config.Target   `json:"target,omitzero"`
+	Instance          config.Instance `json:"instance"`
+	Inputs            map[string]any  `json:"inputs"`
+	PackageDir        string          `json:"package_dir"`
+	StateDir          string          `json:"state_dir"`
+	Interactive       bool            `json:"interactive"`
+	ImageSource       string          `json:"image_source,omitempty"`
+	ReleaseImage      string          `json:"release_image,omitempty"`
+	ManagedCredential json.RawMessage `json:"managed_credential,omitempty"`
 }
 type ActionResult struct {
-	LoginURL     string                      `json:"login_url,omitempty"`
-	AuthRequired bool                        `json:"auth_required"`
-	Diagnostic   string                      `json:"diagnostic,omitempty"`
-	Choices      map[string][]catalog.Choice `json:"choices,omitempty"`
-	Runtime      *RunSpec                    `json:"runtime,omitempty"`
+	LoginURL          string                      `json:"login_url,omitempty"`
+	AuthRequired      bool                        `json:"auth_required"`
+	Diagnostic        string                      `json:"diagnostic,omitempty"`
+	Choices           map[string][]catalog.Choice `json:"choices,omitempty"`
+	Runtime           *RunSpec                    `json:"runtime,omitempty"`
+	ManagedCredential json.RawMessage             `json:"managed_credential,omitempty"`
 }
 type ContainerActionExecutor interface {
 	Exec(context.Context, []string, []byte, func([]byte)) ([]byte, error)

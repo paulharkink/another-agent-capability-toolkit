@@ -40,6 +40,7 @@ type RunSpec struct {
 	BrowserController *BrowserControllerSpec `json:"browser_controller,omitempty"`
 	BrowserVaultKey   *state.Key             `json:"-"`
 	User              string                 `json:"user,omitempty"`
+	NoNewPrivileges   bool                   `json:"no_new_privileges,omitempty"`
 	Image             string                 `json:"image"`
 	BuildContext      string                 `json:"build_context,omitempty"`
 	Args              []string               `json:"args,omitempty"`
@@ -579,6 +580,15 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	if len(s.VaultSecretInputs) > 0 || s.BrowserController != nil {
 		s.VaultHandoffEnabled = true
 	}
+	if !s.VaultHandoffEnabled && s.VaultHandoff == nil {
+		if _, ok := r.VaultTokenIssuer.(vault.ScopedContainerHandoffIssuer); ok {
+			s.VaultHandoffEnabled = true
+			s.VaultSecretInputs = map[string]string{"aact-daemon": vault.NoPrivateInputScope}
+			if s.VaultNamespaceID == "" {
+				s.VaultNamespaceID = k.ID()
+			}
+		}
+	}
 	if len(s.VaultSecretInputs) > 0 || s.BrowserController != nil {
 		if s.VaultHandoff != nil {
 			return Instance{}, errors.New("mapped private inputs require a scoped vault handoff")
@@ -827,6 +837,9 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	if s.User != "" {
 		a = append(a, "--user", s.User)
 	}
+	if s.NoNewPrivileges {
+		a = append(a, "--security-opt", "no-new-privileges:true")
+	}
 	names := make([]string, 0, len(expected))
 	for n := range expected {
 		names = append(names, n)
@@ -960,7 +973,13 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	createdID = strings.TrimSpace(string(b))
 	if s.VaultHandoff != nil {
 		if issuedByRuntime {
-			if bindErr := r.VaultTokenIssuer.BindContainerHandoff(createdID, s.VaultHandoff.Token); bindErr != nil {
+			var bindErr error
+			if binder, ok := r.VaultTokenIssuer.(vault.ContainerHandoffLabelBinder); ok {
+				bindErr = binder.BindContainerHandoffWithLabel(createdID, s.VaultHandoff.Token, name)
+			} else {
+				bindErr = r.VaultTokenIssuer.BindContainerHandoff(createdID, s.VaultHandoff.Token)
+			}
+			if bindErr != nil {
 				return Instance{}, fmt.Errorf("bind vault token to container: %w", bindErr)
 			}
 		}

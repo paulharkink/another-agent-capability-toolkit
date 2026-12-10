@@ -98,6 +98,22 @@ jobs:
 
       - run: go -C test test ./... -count=1
 
+  validate-release-archives:
+    needs: prepare-release
+    runs-on: macos-latest
+    outputs:
+      macos_prompt: ${{ steps.prompt.outputs.present }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.source_commit }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       # Build and validate release binaries before any MCP image is published.
       - uses: goreleaser/goreleaser-action@v6.2.1
         with:
@@ -107,9 +123,31 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           AACT_IMAGE_OWNER: ${{ github.repository_owner }}
 
+      - name: Check release archives
+        env:
+          AACT_ARCHIVE_DIR: ${{ github.workspace }}/dist
+        run: go -C test test ./integration -run '^TestArchiveContracts$' -count=1
+
+      - name: Detect the prompt built from the release tag
+        id: prompt
+        shell: bash
+        run: |
+          if [[ -f scripts/approval/build-release-helpers.sh ]]; then
+            test -x build/approval/darwin/aact-approval-prompt
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.prompt.outputs.present == 'true'
+        with:
+          name: macos-approval-prompt-${{ needs.prepare-release.outputs.source_commit }}
+          path: build/approval/darwin/aact-approval-prompt
+          if-no-files-found: error
+          retention-days: 7
+
   build-mcp-amd64:
     if: inputs.publish_assets_only != true
-    needs: prepare-release
+    needs: [prepare-release, validate-release-archives]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -395,7 +433,7 @@ jobs:
 
   verify-existing-mcp-images:
     if: inputs.publish_assets_only == true && github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == 'main'
-    needs: prepare-release
+    needs: [prepare-release, validate-release-archives]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -415,9 +453,9 @@ jobs:
         run: bash tools/verify-mcp-release-images.sh
 
   publish-release:
-    needs: [prepare-release, publish-mcp-manifests, verify-existing-mcp-images]
+    needs: [prepare-release, validate-release-archives, publish-mcp-manifests, verify-existing-mcp-images]
     if: >-
-      always() && needs.prepare-release.result == 'success' &&
+      always() && needs.prepare-release.result == 'success' && needs.validate-release-archives.result == 'success' &&
       ((inputs.publish_assets_only == true && needs.verify-existing-mcp-images.result == 'success') ||
       (inputs.publish_assets_only != true && needs.publish-mcp-manifests.result == 'success'))
     runs-on: ubuntu-latest
@@ -428,6 +466,15 @@ jobs:
         with:
           ref: ${{ needs.prepare-release.outputs.source_commit }}
           fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        if: needs.validate-release-archives.outputs.macos_prompt == 'true'
+        with:
+          name: macos-approval-prompt-${{ needs.prepare-release.outputs.source_commit }}
+          path: ${{ runner.temp }}/aact-approval
       - uses: goreleaser/goreleaser-action@v6.2.1
         with:
           version: v2.18.2
@@ -435,3 +482,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           AACT_IMAGE_OWNER: ${{ github.repository_owner }}
+          AACT_MACOS_PROMPT: ${{ runner.temp }}/aact-approval/aact-approval-prompt

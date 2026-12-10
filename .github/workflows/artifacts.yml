@@ -11,6 +11,7 @@ on:
       - 'images/browser-authentication-helper/**'
       - 'tools/**'
       - 'scripts/snapshot-release.sh'
+      - 'scripts/approval/**'
       - '.goreleaser.yaml'
       - 'install.sh'
       - 'install.ps1'
@@ -19,7 +20,7 @@ on:
       - '.github/workflows/artifacts.yml'
 jobs:
   archives:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +45,10 @@ jobs:
           AACT_SNAPSHOT_BRANCH: ${{ steps.snapshot-branch.outputs.slug }}
           AACT_RELEASE_IMAGE_VERSION: ${{ steps.snapshot-branch.outputs.image-version }}
           AACT_IMAGE_OWNER: ${{ github.repository_owner }}
+      - name: Verify snapshot archive contents
+        env:
+          AACT_ARCHIVE_DIR: ${{ github.workspace }}/dist
+        run: go -C test test ./integration -run '^TestArchiveContracts$' -count=1
       - uses: actions/upload-artifact@v4
         with:
           name: aact-development-archives

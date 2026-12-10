@@ -25,7 +25,7 @@ def test_loopback_mcp_exposes_read_tools_without_contacting_cluster(tmp_path):
                 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(query,timeout=1) as response:
                     body=response.read().decode(); result=json.loads(next(line[6:] for line in body.splitlines() if line.startswith("data: "))) if body.startswith("event:") else json.loads(body)
                 tools={tool["name"] for tool in result["result"]["tools"]}
-                assert {"list_pods","get_resource","get_logs","list_connections","run_query"}.issubset(tools)
+                assert {"list_pods","get_resource","get_logs","list_connections","run_query","run_command"}.issubset(tools)
                 assert "branch_pipeline_runs" not in tools
                 return
             except OSError as error:

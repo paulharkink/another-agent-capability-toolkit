@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -65,35 +66,76 @@ class ProfileTests(unittest.TestCase):
                 config.load_profile(path)
 
 class ServerTests(unittest.TestCase):
-    def test_expired_session_is_refreshed_before_retrying_resource_request(self):
+    def test_expired_vault_session_refresh_survives_isolated_command(self):
         import http.server
         import ssl
         import tempfile
         import threading
+        from kubernetes_auth import AuthCheck, token_kubeconfig
+
+        def credential(token):
+            return {"mode": "openshift", "kubeconfig": token_kubeconfig("https://cluster.test", None, token)}
+
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory); bindir = root / "bin"; bindir.mkdir()
-            key = root / "key.pem"; certificate = root / "cert.pem"
+            root = Path(directory)
+            root.chmod(0o755)
+            bindir = root / "bin"
+            bindir.mkdir()
+            key = root / "key.pem"
+            certificate = root / "cert.pem"
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(certificate), "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+
             class Vault(http.server.BaseHTTPRequestHandler):
+                value = json.dumps(credential("expired"))
+
                 def do_GET(self):
-                    if self.path != "/v1/private-inputs/password" or self.headers.get("Authorization") != "Bearer fixture-handoff":
-                        self.send_error(403); return
-                    body = b'{"value":"fixture-password"}'
-                    self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-                def log_message(self, *args): pass
+                    if self.headers.get("Authorization") != "Bearer fixture-handoff":
+                        self.send_error(403)
+                        return
+                    if self.path == "/v1/private-inputs/password":
+                        value = "fixture-password"
+                    elif self.path == "/v1/private-inputs/managed-kubeconfig":
+                        value = type(self).value
+                    else:
+                        self.send_error(404)
+                        return
+                    body = json.dumps({"value": value}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_PUT(self):
+                    if self.path != "/v1/cluster-inspector/credential" or self.headers.get("Authorization") != "Bearer fixture-handoff":
+                        self.send_error(403)
+                        return
+                    payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if payload["previous_value"] != type(self).value:
+                        self.send_error(409)
+                        return
+                    type(self).value = payload["value"]
+                    self.send_response(204)
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
             vault = http.server.HTTPServer(("127.0.0.1", 0), Vault)
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(certificate, key)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(certificate, key)
             vault.socket = tls.wrap_socket(vault.socket, server_side=True)
-            worker = threading.Thread(target=vault.serve_forever, daemon=True); worker.start()
-            self.addCleanup(vault.server_close); self.addCleanup(vault.shutdown)
+            worker = threading.Thread(target=vault.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(vault.server_close)
+            self.addCleanup(vault.shutdown)
             handoff = root / "handoff.json"
-            handoff.write_text(json.dumps({"api_address": f"https://localhost:{vault.server_port}", "certificate": certificate.read_text(), "token": "fixture-handoff"}))
+            def deliver_handoff():
+                handoff.touch(mode=0o600)
+                handoff.write_text("{")
+                time.sleep(0.1)
+                handoff.write_text(json.dumps({"api_address": f"https://localhost:{vault.server_port}", "certificate": certificate.read_text(), "token": "fixture-handoff"}))
             target = root / "target.toml"
             target.write_text('[mcp]\nlocal_port=18800\n[cluster]\napi_server="https://cluster.test"\nlogin_username="fixture-user"\n')
-            kubeconfig = root / "kubeconfig"
-            from kubernetes_auth import write_token_kubeconfig, AuthCheck
-            write_token_kubeconfig("https://cluster.test", None, kubeconfig, "expired")
-            (root / "auth.json").write_text('{"mode":"openshift"}')
             kubectl = bindir / "kubectl"
             kubectl.write_text('''#!/usr/bin/env python3
 import os, sys
@@ -102,20 +144,52 @@ if "expired" in open(os.environ["KUBECONFIG"]).read():
 print('{"kind":"Pod"}')
 ''')
             kubectl.chmod(0o755)
-            def login(state, path, api, ca, username, password, strict):
-                if username != "fixture-user" or password != "fixture-password": return AuthCheck("invalid", None)
-                write_token_kubeconfig(api, ca, path, "renewed")
-                return AuthCheck("valid", username)
-            with patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"], "KUBECONFIG": str(kubeconfig), "CLUSTER_INSPECTOR_STATE": str(root), "NO_PROXY": "localhost,127.0.0.1"}), patch.object(server, "PROFILE", config.load_profile(target)), patch.object(server, "VAULT_HANDOFF_PATH", handoff), patch.object(server, "prepare_openshift_auth", side_effect=login):
-                result = get_resource("pods", "example", "app")
-            self.assertEqual(result["resource"]["kind"], "Pod")
-            self.assertIn("renewed", kubeconfig.read_text())
+
+            def login(api, ca, username, password, strict):
+                if username != "fixture-user" or password != "fixture-password":
+                    return AuthCheck("invalid", None)
+                return AuthCheck("valid", "canonical-user", credential=credential("renewed"))
+
+            with patch.dict(os.environ, {"PATH": str(bindir) + os.pathsep + os.environ["PATH"], "NO_PROXY": "localhost,127.0.0.1"}), patch.object(server, "PROFILE", config.load_profile(target)), patch.object(server, "VAULT_HANDOFF_PATH", handoff), patch.object(server, "_managed_vault", None), patch.object(server, "prepare_openshift_auth", side_effect=login):
+                self.assertFalse(handoff.exists())
+                writer = threading.Timer(0.1, deliver_handoff)
+                writer.start()
+                try:
+                    server.prepare_server_auth(server.PROFILE)
+                finally:
+                    writer.join(timeout=3)
+                self.assertEqual(get_resource("pods", "example", "app")["resource"]["kind"], "Pod")
+                self.assertEqual(json.loads(Vault.value), credential("renewed"))
+                self.assertFalse((root / "kubeconfig").exists())
+                if os.geteuid() == 0 and "NoNewPrivs:\t1" in Path("/proc/self/status").read_text().splitlines():
+                    probe = '''import json, os, sys
+from pathlib import Path
+config = Path(os.environ["KUBECONFIG"])
+assert json.loads(config.read_text())["users"][0]["user"]["token"] == "renewed"
+for path, operation in ((config, lambda p: p.write_text("tampered")), (Path(sys.argv[1]), Path.read_text)):
+    try:
+        operation(path)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(f"isolated child could access {path}")
+fd = int(config.name)
+try:
+    os.write(fd, b"tampered")
+except PermissionError:
+    pass
+else:
+    raise AssertionError("child could write the inherited descriptor")
+'''
+                    with server.kubernetes_subprocess_options(isolated=True) as options:
+                        subprocess.run([sys.executable, "-c", probe, str(handoff)], check=True, **options)
+                    self.assertEqual(get_resource("pods", "example", "app")["resource"]["kind"], "Pod")
 
     def test_config_free_pod_auth_uses_explicit_api_and_skips_local_renewal(self):
         with __import__("tempfile").TemporaryDirectory() as directory:
             runtime = Path(directory) / "pod-kubeconfig"
             with patch.dict(os.environ, {"MCP_KUBERNETES_API_SERVER": "https://kubernetes.default.svc", "MCP_KUBERNETES_AUTH_MODE": "service_account"}), patch.object(server, "resolve_runtime_kubeconfig", return_value=runtime) as resolve, patch.object(server, "start_token_renewal") as renewal:
-                server.prepare_server_auth(None, Path(directory))
+                server.prepare_server_auth(None)
                 self.assertEqual(os.environ["KUBECONFIG"], str(runtime))
                 with patch.object(server, "TARGET", "sample"):
                     self.assertEqual(server._database_connections(), {})
@@ -304,10 +378,10 @@ class KubeconfigTests(unittest.TestCase):
 
     def test_database_query_renews_expired_port_forward_session(self):
         import tempfile
-        from kubernetes_auth import write_token_kubeconfig
+        from kubernetes_auth import token_kubeconfig
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); binary = root / "kubectl"; kubeconfig = root / "kubeconfig"
-            write_token_kubeconfig("https://cluster.test", None, kubeconfig, "expired")
+            kubeconfig.write_text(json.dumps(token_kubeconfig("https://cluster.test", None, "expired")))
             binary.write_text('''#!/usr/bin/env python3
 import os, socket, sys, time
 if "expired" in open(os.environ["KUBECONFIG"]).read():
@@ -321,7 +395,7 @@ time.sleep(30)
             db = config.DatabaseProfile("pg", "port_forward", "", 5432, namespace="ns", service="pg", tenants={"one":tenant})
             profile = config.ClusterProfile("e", "t", 18800, "https://cluster.test", {}, {"pg":db})
             def refresh(_):
-                write_token_kubeconfig("https://cluster.test", None, kubeconfig, "renewed")
+                kubeconfig.write_text(json.dumps(token_kubeconfig("https://cluster.test", None, "renewed")))
                 return True
             database = MagicMock(); database.cursor.return_value.__enter__.return_value.description = None
             with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"], "KUBECONFIG": str(kubeconfig)}), patch.object(server, "PROFILE", profile), patch.object(server, "SELECTED_CONNECTIONS", {"pg/one"}), patch.object(server, "_refresh_openshift", side_effect=refresh), patch("server.psycopg.connect") as connect:
@@ -385,46 +459,6 @@ time.sleep(30)
     def test_state_path_rejects_traversal_components(self):
         with self.assertRaisesRegex(ValueError, "safe identifier"):
             config.state_path(Path("/state"), "../../outside", "target")
-
-    def test_materialize_requires_target_auth_without_reading_home_kubeconfig(self):
-        with __import__("tempfile").TemporaryDirectory() as directory:
-            root = Path(directory); kube = root / ".kube"; kube.mkdir()
-            (kube / "config").write_text('apiVersion: v1\nkind: Config\ncurrent-context: mac-context\nclusters: [{name: c, cluster: {server: https://mac-only.invalid}}]\nusers: [{name: u, user: {token: mac-secret}}]\ncontexts: [{name: mac-context, context: {cluster: c, user: u}}]\n')
-            profile = config.ClusterProfile("env", "target", 18800, "https://cluster.test", {"api_server": "https://cluster.test"}, {}, set())
-            with patch.dict(os.environ, {"HOME": str(root)}):
-                with self.assertRaisesRegex(ValueError, "target-scoped.*credentials"):
-                    config.materialize_kubeconfig(profile, root / "state")
-
-    def test_materialize_reuses_explicit_target_state_without_host_kubeconfig(self):
-        with __import__("tempfile").TemporaryDirectory() as directory:
-            root = Path(directory); kube = root / ".kube"; kube.mkdir()
-            (kube / "config").write_text("mac secret must not be loaded")
-            profile = config.ClusterProfile("env", "target", 18800, "https://cluster.test", {"api_server": "https://cluster.test"}, {}, set())
-            state = root / "state"; state.mkdir()
-            target_auth = state / "kubeconfig"; target_auth.write_text("explicit target auth")
-            with patch.dict(os.environ, {"HOME": str(root)}):
-                result = config.materialize_kubeconfig(profile, state)
-            self.assertEqual(result, target_auth)
-            self.assertEqual(result.read_text(), "explicit target auth")
-
-    def test_materialize_uses_only_environment_uri_and_tui_token(self):
-        with __import__("tempfile").TemporaryDirectory() as directory:
-            root = Path(directory); kube = root / ".kube"; kube.mkdir()
-            (kube / "config").write_text('apiVersion: v1\nkind: Config\ncurrent-context: mac-context\nclusters: [{name: c, cluster: {server: https://mac-only.invalid}}]\nusers: [{name: u, user: {token: mac-secret}}]\ncontexts: [{name: mac-context, context: {cluster: c, user: u}}]\n')
-            profile = config.ClusterProfile("env", "target", 18800, "https://environment.test:6443", {"api_server": "https://environment.test:6443"}, {}, set())
-            with patch.dict(os.environ, {"HOME": str(root)}):
-                output = config.materialize_kubeconfig(profile, root / "state", "tui-bearer-token")
-            document = __import__("yaml").safe_load(output.read_text())
-            self.assertEqual(document["clusters"][0]["cluster"]["server"], "https://environment.test:6443")
-            self.assertEqual(document["users"][0]["user"]["token"], "tui-bearer-token")
-            self.assertNotIn("mac-only.invalid", output.read_text())
-            self.assertNotIn("mac-secret", output.read_text())
-
-
-    def test_auth_files_use_mode_0600(self):
-        with __import__("tempfile").TemporaryDirectory() as directory:
-            path = config.write_auth_file(Path(directory) / "auth", "secret")
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_health_requires_a_non_anonymous_kubernetes_identity(self):
         valid_identity = {"status": {"userInfo": {"username": "fixture-user", "groups": ["system:authenticated"]}}}

@@ -37,7 +37,11 @@ func TestClusterAuthMethodActionFixture(t *testing.T) {
 	if err := os.WriteFile(os.Getenv("AACT_CLUSTER_METHOD_RESULT"), []byte(method), 0600); err != nil {
 		os.Exit(3)
 	}
-	fmt.Println(`{"auth_required":false}`)
+	mode := method
+	if mode == "password" {
+		mode = "openshift"
+	}
+	fmt.Printf(`{"auth_required":false,"managed_credential":{"mode":%q,"kubeconfig":{"apiVersion":"v1","kind":"Config","clusters":[{"name":"fixture","cluster":{"server":"https://cluster.test"}}],"users":[{"name":"fixture","user":{"token":"fixture-cluster-token"}}],"contexts":[{"name":"fixture","context":{"cluster":"fixture","user":"fixture"}}],"current-context":"fixture"}}}`, mode)
 	os.Exit(0)
 }
 
@@ -92,6 +96,22 @@ func TestClusterAuthenticationUsesSelectedSavedMethod(t *testing.T) {
 		actual, err := os.ReadFile(result)
 		if err != nil || string(actual) != step.method {
 			t.Fatalf("selected %s, action received %q (%v)", step.method, actual, err)
+		}
+		key, err := store.ResolveInstanceKey(ref.PackID, ref.CapabilityID, ref.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		credential, found, err := secret.Get(key.ID(), vault.ClusterInspectorCredentialName)
+		if err != nil || !found {
+			t.Fatalf("managed cluster credential not stored in vault: %v", err)
+		}
+		wantMode := step.method
+		if wantMode == "password" {
+			wantMode = "openshift"
+		}
+		var managed struct{ Mode string }
+		if err = json.Unmarshal(credential, &managed); err != nil || managed.Mode != wantMode {
+			t.Fatalf("managed credential mode = %q, want %q (%v)", managed.Mode, wantMode, err)
 		}
 	}
 	if _, err := svc.RunInstanceMCP(context.Background(), "authenticate", app.InstanceRequest{Ref: ref, Inputs: map[string]any{"password": "replacement"}}, ""); err != nil {

@@ -22,8 +22,9 @@ type clientContextKey struct{}
 
 // ClientIdentity describes the instance and container bound to a credential.
 type ClientIdentity struct {
-	Instance    string
-	ContainerID string
+	Instance     string
+	ContainerID  string
+	DisplayLabel string // optional, host-authorized presentation only
 }
 
 // ClientFromContext returns the client authenticated by the daemon host.

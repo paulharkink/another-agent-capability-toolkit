@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/app"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/approvalconfig"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/approvalprompt"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/daemon"
@@ -44,6 +46,7 @@ aact uninstall PACKAGE --agent AGENT     Remove owned registrations and skill
 aact mcp list|status [--json]             Show MCPs from every Capability Pack
 aact mcp start|stop|logs|prepare|authenticate CAPABILITY --instance NAME [--mcp SERVER]
 aact version [list | upgrade | install VERSION]
+aact approval helper|pair|local|status|address|unpair
 aact instance create CAPABILITY NAME
 aact agents | settings                   Show supported agents / configuration
 aact config set-instance-directory PATH  Save a default instance configuration directory
@@ -102,6 +105,25 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	if errOut == nil {
 		errOut = io.Discard
+	}
+	if approvalprompt.IsWorkerInvocation(args) {
+		return approvalprompt.RunWorker()
+	}
+	if len(args) >= 1 && (args[0] == "approval" || args[0] == approvalconfig.LocalHelperCommand || args[0] == approvalconfig.LocalBootstrapCommand) {
+		var err error
+		switch args[0] {
+		case approvalconfig.LocalHelperCommand:
+			err = runLocalApprovalHelper(ctx)
+		case approvalconfig.LocalBootstrapCommand:
+			err = approvalconfig.BootstrapLocal(ctx, in, out)
+		default:
+			err = runApprovalCommand(ctx, args[1:], in, out, errOut)
+		}
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		return 0
 	}
 	if len(args) > 0 && args[0] == "__vault-daemon" {
 		if err := vault.RunDetached(ctx, in); err != nil {

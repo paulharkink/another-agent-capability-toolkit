@@ -11,6 +11,7 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/picker"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 )
 
 // ordinaryCancellation recognizes cancellation only when the returned error
@@ -55,6 +56,18 @@ func cancellationError(resultErrors []string, err error) error {
 // It deliberately does not interpret configured source paths as evidence that
 // credentials were imported or that authentication currently works.
 func (s *Service) credentialObservation(p catalog.Package, k state.Key) (string, string) {
+	if p.ID == "cluster-inspector" {
+		if backend := s.Store.ConfiguredSecretBackend(); backend != nil {
+			value, found, err := backend.Get(k.ID(), vault.ClusterInspectorCredentialName)
+			defer clear(value)
+			if err != nil {
+				return "unknown", "Could not check the Cluster Inspector credential in the vault."
+			}
+			if found && len(value) != 0 {
+				return "present", "Managed credential is in the vault; authentication was not checked."
+			}
+		}
+	}
 	if p.MCP == nil || len(p.MCP.CredentialFiles) == 0 {
 		return "unknown", "This capability does not declare managed credential files."
 	}

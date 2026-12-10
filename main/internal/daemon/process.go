@@ -31,6 +31,11 @@ type ProcessSpec struct {
 	StartupTimeout time.Duration
 }
 
+// ConfigureDetachedProcess gives a native long-running child its own process group.
+func ConfigureDetachedProcess(cmd *exec.Cmd) {
+	configureDetachedProcess(cmd)
+}
+
 func StartProcess(spec ProcessSpec) (Info, error) {
 	if err := spec.validate(); err != nil {
 		return Info{}, err

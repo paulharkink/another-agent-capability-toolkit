@@ -444,6 +444,10 @@ func (h *Helper) Run(ctx context.Context, id string, q mcp.ActionRequest) (mcp.A
 			return result, nil
 		}
 		if id == "cluster-inspector" {
+			// The server drops CLI commands to an unprivileged user. Its own
+			// vault handoff stays private to the server's runtime user.
+			spec.User = "0:0"
+			spec.NoNewPrivileges = true
 			spec.Env["CLUSTER_INSPECTOR_CONFIG"] = "/config/target.toml"
 			spec.Env["CLUSTER_INSPECTOR_TARGET"] = q.Target.Name
 			spec.Env["CLUSTER_INSPECTOR_STATE"] = "/state"

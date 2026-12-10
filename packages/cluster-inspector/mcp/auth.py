@@ -1,16 +1,20 @@
-"""Validate selected configuration and target-scoped credentials in Docker.
+"""Validate target credentials and return new material over AACT's private action pipe.
 
 Invocation: python /app/auth.py prepare|authenticate < action-request.json.
-The helper maps target.path to /config/<name>.toml and state_dir to /state.
 An explicitly selected kubeconfig input must be mounted read-only and remapped.
-Only explicit authenticate actions prepare new credentials; prepare checks cache.
 """
+
 from __future__ import annotations
+
 import json
 from pathlib import Path
 import sys
+
 from config import load_profile, validate_selections
-from kubernetes_auth import load_cached_auth, prepare_token_auth, prepare_kubeconfig_auth, prepare_openshift_auth
+from kubernetes_auth import (
+    AuthCheck, check_managed_auth, load_legacy_credential, prepare_kubeconfig_auth,
+    prepare_openshift_auth, prepare_token_auth,
+)
 
 
 def prepare_auth(request: dict) -> dict:
@@ -28,34 +32,46 @@ def prepare_auth(request: dict) -> dict:
     if not isinstance(selections, list) or any(not isinstance(item, str) for item in selections):
         raise ValueError("connections must be an array of DBMS/tenant identifiers.")
     validate_selections(profile, selections)
-    state = Path(request.get("state_dir", "/state"))
-    credential = state / "kubeconfig"
+
+    saved = request.get("managed_credential")
     ca = profile.cluster.get("ca_data")
     strict = profile.cluster.get("verify_x509_strict", True)
-    if request.get("action") == "authenticate" and inputs.get("token"):
-        token = inputs["token"]
-        if not isinstance(token, str):
+    authenticating = request.get("action") == "authenticate"
+    check = AuthCheck("invalid", None)
+    replacement = None
+    mode = None
+    if not authenticating:
+        existing = saved if saved is not None else load_legacy_credential(Path(request.get("state_dir", "/state")))
+        if existing is not None:
+            check = check_managed_auth(existing, profile.api_server, ca, strict)
+            if isinstance(existing, dict):
+                mode = existing.get("mode")
+            if saved is None and check.status == "valid":
+                replacement = existing
+
+    methods = ("token", "kubeconfig", "password") if authenticating else ("password", "token", "kubeconfig")
+    method = next((name for name in methods if inputs.get(name) and (
+        authenticating or (name == "password" and (mode != "openshift" or check.status == "invalid"))
+        or (name != "password" and mode != name)
+    )), None)
+    if method == "token":
+        if not isinstance(inputs["token"], str):
             raise ValueError("token must be a string.")
-        check = prepare_token_auth(state, credential, profile.api_server, ca, token, strict)
-    elif request.get("action") == "authenticate" and inputs.get("kubeconfig"):
-        check = prepare_kubeconfig_auth(state, credential, Path(inputs["kubeconfig"]), profile.api_server)
-    elif request.get("action") == "authenticate" and inputs.get("password"):
-        check = prepare_openshift_auth(state, credential, profile.api_server, ca, inputs.get("username", ""), inputs["password"], strict)
-    elif request.get("action") == "authenticate":
+        check = prepare_token_auth(profile.api_server, ca, inputs["token"], strict)
+    elif method == "kubeconfig":
+        check = prepare_kubeconfig_auth(Path(inputs["kubeconfig"]), profile.api_server)
+    elif method == "password":
+        check = prepare_openshift_auth(profile.api_server, ca, inputs.get("username", ""), inputs["password"], strict)
+    elif authenticating:
         raise ValueError("Enter a Token or select a source kubeconfig, or provide an OpenShift username and password, before authenticating.")
-    else:
-        try:
-            mode = json.loads((state / "auth.json").read_text()).get("mode")
-        except (OSError, ValueError, AttributeError):
-            mode = None
-        check = load_cached_auth(state, credential, profile.api_server, ca, strict)
-        if inputs.get("password") and (check.status == "invalid" or mode != "openshift"):
-            check = prepare_openshift_auth(state, credential, profile.api_server, ca, inputs.get("username", ""), inputs["password"], strict)
-        elif inputs.get("token") and mode != "token":
-            check = prepare_token_auth(state, credential, profile.api_server, ca, inputs["token"], strict)
-        elif inputs.get("kubeconfig") and mode != "kubeconfig":
-            check = prepare_kubeconfig_auth(state, credential, Path(inputs["kubeconfig"]), profile.api_server)
-    result = {"auth_required": check.status != "valid"}
+    if method is not None:
+        replacement = check.credential
+
+    already_managed = not authenticating and saved is not None and method is None
+    ready = check.status == "valid" or (already_managed and check.status == "inconclusive")
+    result = {"auth_required": not ready}
+    if replacement is not None:
+        result["managed_credential"] = replacement
     if check.diagnostic:
         result["diagnostic"] = check.diagnostic
     known = sorted(f"{db}/{tenant}" for db, item in profile.dbms.items() for tenant in item.tenants)

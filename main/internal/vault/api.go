@@ -45,6 +45,7 @@ type API struct {
 	store              *Store
 	tokens             map[string]string              // bearer token -> capability-instance ID
 	owners             map[string]string              // bearer token -> container ID
+	containerLabels    map[string]string              // bearer token -> trusted container display label
 	privateInputScopes map[string]map[string]struct{} // bearer token -> readable private input names
 	browserService     *browsercontroller.Service
 }
@@ -66,14 +67,22 @@ func (a *API) RevokeTokensForInstance(namespace string) error {
 		}
 		delete(a.tokens, token)
 		delete(a.owners, token)
+		delete(a.containerLabels, token)
 		delete(a.privateInputScopes, token)
 	}
 	return result
 }
 
 func (a *API) BindTokenContainer(token, containerID string) error {
+	return a.BindTokenContainerWithLabel(token, containerID, "")
+}
+
+func (a *API) BindTokenContainerWithLabel(token, containerID, label string) error {
 	if containerID == "" || strings.Contains(containerID, "/") {
 		return errors.New("invalid container ID")
+	}
+	if len(label) > 128 {
+		return errors.New("invalid container display label")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -81,10 +90,18 @@ func (a *API) BindTokenContainer(token, containerID string) error {
 	if !ok {
 		return errors.New("vault token not found")
 	}
-	if err := a.persistTokenLocked(token, namespace, containerID); err != nil {
+	if label == "" && a.owners[token] == containerID {
+		label = a.containerLabels[token]
+	}
+	if err := a.persistTokenLocked(token, namespace, containerID, label); err != nil {
 		return err
 	}
 	a.owners[token] = containerID
+	if label != "" {
+		a.containerLabels[token] = label
+	} else {
+		delete(a.containerLabels, token)
+	}
 	return nil
 }
 
@@ -105,6 +122,7 @@ func (a *API) RevokeTokensForContainer(namespace, containerID string) error {
 		}
 		delete(a.tokens, token)
 		delete(a.owners, token)
+		delete(a.containerLabels, token)
 		delete(a.privateInputScopes, token)
 	}
 	return result
@@ -130,6 +148,7 @@ func (a *API) RevokeTokensByContainerID(containerID string) error {
 		}
 		delete(a.tokens, token)
 		delete(a.owners, token)
+		delete(a.containerLabels, token)
 		delete(a.privateInputScopes, token)
 	}
 	return result
@@ -147,7 +166,7 @@ func (a *API) IssueToken(namespace string) (string, error) {
 	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.persistTokenLocked(token, namespace, ""); err != nil {
+	if err := a.persistTokenLocked(token, namespace, "", ""); err != nil {
 		return "", fmt.Errorf("persist container vault token: %w", err)
 	}
 	a.tokens[token] = namespace
@@ -185,12 +204,13 @@ func (a *API) IssuePrivateInputToken(namespace string, names []string) (string, 
 	return token, nil
 }
 
-func (a *API) persistTokenLocked(token, namespace, containerID string) error {
+func (a *API) persistTokenLocked(token, namespace, containerID, label string) error {
 	encoded, err := json.Marshal(struct {
 		Namespace          string   `json:"namespace"`
 		ContainerID        string   `json:"container_id,omitempty"`
+		DisplayLabel       string   `json:"display_label,omitempty"`
 		PrivateInputAccess []string `json:"private_input_access,omitempty"`
-	}{namespace, containerID, sortedPrivateInputNames(a.privateInputScopes[token])})
+	}{namespace, containerID, label, sortedPrivateInputNames(a.privateInputScopes[token])})
 	if err != nil {
 		return err
 	}
@@ -231,6 +251,7 @@ func (a *API) RevokeToken(token string) error {
 	}
 	delete(a.tokens, token)
 	delete(a.owners, token)
+	delete(a.containerLabels, token)
 	delete(a.privateInputScopes, token)
 	return nil
 }
@@ -247,6 +268,7 @@ func (a *API) LoadTokens() error {
 		var record struct {
 			Namespace          string   `json:"namespace"`
 			ContainerID        string   `json:"container_id"`
+			DisplayLabel       string   `json:"display_label"`
 			PrivateInputAccess []string `json:"private_input_access"`
 		}
 		namespace := string(rawNamespace)
@@ -269,6 +291,9 @@ func (a *API) LoadTokens() error {
 		}
 		if record.ContainerID != "" {
 			a.owners[token] = record.ContainerID
+			if record.DisplayLabel != "" && len(record.DisplayLabel) <= 128 {
+				a.containerLabels[token] = record.DisplayLabel
+			}
 		}
 	}
 	return nil
@@ -279,7 +304,10 @@ func NewAPI(store *Store, tokens map[string]string) *API {
 	for token, namespace := range tokens {
 		copyTokens[token] = namespace
 	}
-	return &API{store: store, tokens: copyTokens, owners: map[string]string{}, privateInputScopes: map[string]map[string]struct{}{}}
+	return &API{
+		store: store, tokens: copyTokens, owners: map[string]string{},
+		containerLabels: map[string]string{}, privateInputScopes: map[string]map[string]struct{}{},
+	}
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -295,6 +323,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/private-inputs/") {
 		a.servePrivateInput(w, r, namespace, token)
+		return
+	}
+	if r.URL.Path == "/v1/cluster-inspector/credential" {
+		a.serveClusterInspectorCredential(w, r, namespace, token)
 		return
 	}
 	restricted, _, valid := a.tokenScope(token, namespace, "")
@@ -404,6 +436,10 @@ func (a *API) servePrivateInput(w http.ResponseWriter, r *http.Request, namespac
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if name == ClusterInspectorCredentialName {
+		a.readClusterInspectorCredential(w, namespace)
+		return
+	}
 	encoded, found, err := a.store.Get(namespace, privateInputEnvelopeSecretName)
 	if err != nil {
 		http.Error(w, "private input unavailable", http.StatusInternalServerError)
@@ -460,7 +496,7 @@ func (a *API) AuthenticateDaemonRequest(header string) (daemon.ClientIdentity, b
 	if current, exists := a.tokens[token]; !exists || current != namespace {
 		return daemon.ClientIdentity{}, false
 	}
-	return daemon.ClientIdentity{Instance: namespace, ContainerID: a.owners[token]}, true
+	return daemon.ClientIdentity{Instance: namespace, ContainerID: a.owners[token], DisplayLabel: a.containerLabels[token]}, true
 }
 
 func (a *API) authenticateToken(header string) (string, string, bool) {

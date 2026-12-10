@@ -24,11 +24,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/approvalconfig"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/browsercontroller"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/daemon"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/process"
@@ -157,31 +159,41 @@ func startDetached(executable, stateRoot string, password []byte, apiListenAddre
 	executableValidated := false
 	if info, err := readDaemonInfoState(root); err == nil {
 		if daemonHealthy(info) {
-			updated, routeErr := EnsureContainerAPIReachable(info, controlToken)
-			if routeErr == nil {
-				return updated, nil
-			}
-			var statusErr *controlStatusError
-			if errors.As(routeErr, &statusErr) && statusErr.statusCode == http.StatusServiceUnavailable && runtime.GOOS == "linux" && isLoopbackListenAddress(bindAddress) {
-				if !canReuseLoopbackDaemon(info, bindAddress) {
-					return DaemonInfo{}, fmt.Errorf("reuse vault daemon while Docker is unavailable: existing bind %q does not match requested loopback bind %q", info.APIListenIP, bindAddress)
+			if legacy || slices.Contains(info.Services, "approvals") {
+				updated, routeErr := EnsureContainerAPIReachable(info, controlToken)
+				if routeErr == nil {
+					return updated, nil
 				}
-				// The UI can keep using the vault while Docker is stopped. A later
-				// container handoff retries route setup after Docker starts.
-				return info, nil
-			}
-			if !errors.Is(routeErr, errContainerRouteEndpointUnsupported) && !(errors.As(routeErr, &statusErr) && statusErr.statusCode == http.StatusNotFound) {
-				return DaemonInfo{}, routeErr
+				var statusErr *controlStatusError
+				if errors.As(routeErr, &statusErr) && statusErr.statusCode == http.StatusServiceUnavailable && runtime.GOOS == "linux" && isLoopbackListenAddress(bindAddress) {
+					if !canReuseLoopbackDaemon(info, bindAddress) {
+						return DaemonInfo{}, fmt.Errorf("reuse vault daemon while Docker is unavailable: existing bind %q does not match requested loopback bind %q", info.APIListenIP, bindAddress)
+					}
+					// Containers retry route setup after Docker starts.
+					return info, nil
+				}
+				if !errors.Is(routeErr, errContainerRouteEndpointUnsupported) && !(errors.As(routeErr, &statusErr) && statusErr.statusCode == http.StatusNotFound) {
+					return DaemonInfo{}, routeErr
+				}
 			}
 			if err := ensureCurrentManagedExecutable(executable); err != nil {
 				return DaemonInfo{}, err
 			}
 			executableValidated = true
-			// Older daemons have no authenticated route-management endpoint. Stop
-			// that process with the durable control token and start the current
-			// implementation using the new host-reachable listener policy.
+			// Older daemons lack approval or authenticated route management.
+			// Use the durable control token to replace the process.
+			previousPort := mustPort(info.APIAddress)
+			if validPort(previousPort) {
+				vaultStore, err := Open(filepath.Join(root, "credentials.kdbx"), password)
+				if err != nil {
+					return DaemonInfo{}, err
+				}
+				if err := vaultStore.Put(daemonSecretNamespace, daemonAPIPortName, []byte(previousPort)); err != nil {
+					return DaemonInfo{}, fmt.Errorf("preserve prior AACT daemon API port: %w", err)
+				}
+			}
 			if err := StopDetached(info, controlToken); err != nil {
-				return DaemonInfo{}, fmt.Errorf("replace old vault daemon for container access: %w", err)
+				return DaemonInfo{}, fmt.Errorf("replace old AACT daemon: %w", err)
 			}
 		}
 		_ = os.Remove(infoPath)
@@ -340,7 +352,16 @@ func RevokeContainerToken(info DaemonInfo, controlToken []byte, token string) er
 }
 
 func BindContainerToken(info DaemonInfo, controlToken []byte, containerID, token string) error {
-	return controlRequest(info, string(controlToken), http.MethodPut, "/tokens/"+token+"/container", map[string]string{"container_id": containerID}, nil)
+	return BindContainerTokenWithLabel(info, controlToken, containerID, token, "")
+}
+
+// BindContainerTokenWithLabel binds trusted Docker presentation metadata without changing token scope.
+func BindContainerTokenWithLabel(info DaemonInfo, controlToken []byte, containerID, token, label string) error {
+	request := struct {
+		ContainerID  string `json:"container_id"`
+		DisplayLabel string `json:"display_label,omitempty"`
+	}{ContainerID: containerID, DisplayLabel: label}
+	return controlRequest(info, string(controlToken), http.MethodPut, "/tokens/"+token+"/container", request, nil)
 }
 
 func RevokeContainerTokens(info DaemonInfo, controlToken []byte, namespace, containerID string) error {
@@ -514,6 +535,10 @@ func (s *Store) RevokeContainerHandoffs(namespace string) error {
 }
 
 func (s *Store) BindContainerHandoff(containerID, token string) error {
+	return s.BindContainerHandoffWithLabel(containerID, token, "")
+}
+
+func (s *Store) BindContainerHandoffWithLabel(containerID, token, label string) error {
 	s.mu.Lock()
 	if s.daemonInfo == nil || len(s.controlToken) == 0 {
 		s.mu.Unlock()
@@ -523,7 +548,7 @@ func (s *Store) BindContainerHandoff(containerID, token string) error {
 	controlToken := append([]byte(nil), s.controlToken...)
 	s.mu.Unlock()
 	defer clear(controlToken)
-	return BindContainerToken(info, controlToken, containerID, token)
+	return BindContainerTokenWithLabel(info, controlToken, containerID, token, label)
 }
 
 func (s *Store) RevokeContainerHandoff(namespace, containerID string) error {
@@ -616,7 +641,7 @@ func runVaultService(parent context.Context, config daemonBootstrap, legacy bool
 			return err
 		}
 	}
-	apiListener, err := net.Listen("tcp", bindAddress)
+	apiListener, err := listenDaemonAPI(store, bindAddress)
 	if err != nil {
 		return err
 	}
@@ -642,12 +667,7 @@ func runVaultService(parent context.Context, config daemonBootstrap, legacy bool
 		APIListenIP:    bindIP,
 		APICertificate: publicCert,
 		ControlAddress: "http://" + controlListener.Addr().String(),
-		Services:       []string{"vault", "browser"},
-	}
-	if err := writeDaemonInfo(infoPath, info); err != nil {
-		_ = apiListener.Close()
-		_ = controlListener.Close()
-		return err
+		Services:       []string{"vault", "browser", "approvals"},
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -663,6 +683,27 @@ func runVaultService(parent context.Context, config daemonBootstrap, legacy bool
 		_ = apiListener.Close()
 		_ = controlListener.Close()
 		_ = os.Remove(infoPath)
+		return err
+	}
+	approvalStore := approvalconfig.DaemonStore(config.StateRoot)
+	approvalKey, approvalErr := approvalStore.Key()
+	if approvalErr == nil {
+		approvalErr = approvalconfig.Attach(ctx, host, approvalStore, approvalKey)
+	}
+	if approvalErr != nil {
+		fmt.Fprintln(os.Stderr, "approval service unavailable:", approvalErr)
+	} else {
+		if !legacy && approvalconfig.AutoStartLocal(config.StateRoot) {
+			go func() {
+				if err := approvalconfig.StartLocal(ctx, approvalStore, approvalKey); err != nil && ctx.Err() == nil {
+					fmt.Fprintln(os.Stderr, "local approval helper unavailable:", err)
+				}
+			}()
+		}
+	}
+	if err := writeDaemonInfo(infoPath, info); err != nil {
+		_ = apiListener.Close()
+		_ = controlListener.Close()
 		return err
 	}
 	go runBrowserReaper(ctx, api)
@@ -1098,13 +1139,14 @@ func controlHandler(api *API, token string, stop context.CancelFunc, network *ap
 				return
 			}
 			var request struct {
-				ContainerID string `json:"container_id"`
+				ContainerID  string `json:"container_id"`
+				DisplayLabel string `json:"display_label,omitempty"`
 			}
 			if err := decodeControlJSON(w, r, &request); err != nil {
 				http.Error(w, "invalid request", http.StatusBadRequest)
 				return
 			}
-			if err := api.BindTokenContainer(parts[0], request.ContainerID); err != nil {
+			if err := api.BindTokenContainerWithLabel(parts[0], request.ContainerID, request.DisplayLabel); err != nil {
 				http.Error(w, "cannot bind token to container", http.StatusBadRequest)
 				return
 			}
@@ -1159,18 +1201,7 @@ func NewContainerHTTPClient(info DaemonInfo) (*http.Client, error) {
 	if err := validateDaemonInfo(info); err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode([]byte(info.APICertificate))
-	if block == nil {
-		return nil, errors.New("vault daemon certificate is missing")
-	}
-	certificate, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse vault daemon certificate: %w", err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(certificate)
-	apiURL, _ := url.Parse(info.APIAddress)
-	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: apiURL.Hostname(), MinVersion: tls.VersionTLS12}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+	return daemon.NewPinnedHTTPClient(info.APIAddress, info.APICertificate)
 }
 
 func loadOrCreateDaemonCertificate(store *Store) (tls.Certificate, string, error) {
