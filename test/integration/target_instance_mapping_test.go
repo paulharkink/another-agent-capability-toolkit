@@ -24,6 +24,7 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 )
 
 func TestCapabilityTargetInstanceMappingManifest(t *testing.T) {
@@ -488,7 +489,7 @@ func TestSharedInstanceSecretIsAvailableFromEveryTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +532,7 @@ func TestOneToOneInstanceAndTargetSecretsUseTheirOwnDefaultEntries(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +735,7 @@ func TestSavingInstanceResolvesPrivateVaultPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +796,7 @@ vault_path = "clusters/${target}/password"
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +882,7 @@ func TestVaultMappedBooleanInputRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -936,7 +937,7 @@ func TestDifferentCapabilitiesCanUseSameApprovedVaultEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1029,7 +1030,7 @@ vault_path = "clusters/${target}/password"
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1171,7 +1172,7 @@ func TestSharedRuntimeReceivesEveryTargetConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets, err := vault.Open(filepath.Join(t.TempDir(), "vault.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(t.TempDir(), "vault.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}

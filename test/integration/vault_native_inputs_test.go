@@ -13,6 +13,7 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/test/internal/vaultfixture"
 	keepass "github.com/tobischo/gokeepasslib/v3"
 )
 
@@ -20,7 +21,7 @@ func TestSavedInputsAreNativeKeePassFields(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "credentials.kdbx")
 	password := []byte("isolated-fixture-master-password")
-	secrets, err := vault.Open(path, password)
+	secrets, err := vaultfixture.Open(path, password)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestSavedInputsAreNativeKeePassFields(t *testing.T) {
 }
 
 func TestOneVaultTokenGrantsWholeEntriesAcrossPaths(t *testing.T) {
-	store, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("isolated-fixture-master-password"))
+	store, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("isolated-fixture-master-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +185,7 @@ func TestOneVaultTokenGrantsWholeEntriesAcrossPaths(t *testing.T) {
 }
 
 func TestRunningVaultTokenUsesUpdatedEntryPermissions(t *testing.T) {
-	store, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
+	store, err := vaultfixture.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +242,7 @@ func TestStandaloneVaultMigrationMovesExistingPrivateInputs(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "credentials.kdbx")
 	master := "isolated-fixture-master-password"
-	secrets, err := vault.Open(path, []byte(master))
+	secrets, err := vaultfixture.Open(path, []byte(master))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +297,7 @@ func TestStandaloneVaultMigrationReportsUnmappedOldRecords(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "credentials.kdbx")
 	master := "isolated-fixture-master-password"
-	secrets, err := vault.Open(path, []byte(master))
+	secrets, err := vaultfixture.Open(path, []byte(master))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestStandaloneVaultMigrationPreservesConflictingOldRecords(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "credentials.kdbx")
 	master := "isolated-fixture-master-password"
-	secrets, err := vault.Open(path, []byte(master))
+	secrets, err := vaultfixture.Open(path, []byte(master))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +363,7 @@ func TestStandaloneVaultMigrationPreservesConflictingOldRecords(t *testing.T) {
 func TestStandaloneVaultMigrationReportsUnmappedPlaintextRecords(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "credentials.kdbx")
-	if _, err := vault.Open(path, []byte("fixture-vault-password")); err != nil {
+	if _, err := vaultfixture.Open(path, []byte("fixture-vault-password")); err != nil {
 		t.Fatal(err)
 	}
 	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
@@ -412,7 +413,7 @@ func TestStandaloneVaultMigrationFindsPackPresetWithoutInstanceRecord(t *testing
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "credentials.kdbx")
-	secrets, err := vault.Open(path, []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(path, []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +438,7 @@ func TestStandaloneVaultMigrationFindsPackPresetWithoutInstanceRecord(t *testing
 
 func TestNativeInputRevisionChangesWhenCredentialRotates(t *testing.T) {
 	root := t.TempDir()
-	secrets, err := vault.Open(filepath.Join(root, "credentials.kdbx"), []byte("isolated-fixture-master-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(root, "credentials.kdbx"), []byte("isolated-fixture-master-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +466,7 @@ func TestNativeInputRevisionChangesWhenCredentialRotates(t *testing.T) {
 
 func TestSavedInstanceUsesItsResolvedPrivateVaultPath(t *testing.T) {
 	root := t.TempDir()
-	secrets, err := vault.Open(filepath.Join(root, "credentials.kdbx"), []byte("isolated-fixture-master-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(root, "credentials.kdbx"), []byte("isolated-fixture-master-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +494,7 @@ func TestSavedInstanceUsesItsResolvedPrivateVaultPath(t *testing.T) {
 
 func TestInstanceCannotUseAnotherCapabilityPrivateVaultPath(t *testing.T) {
 	root := t.TempDir()
-	secrets, err := vault.Open(filepath.Join(root, "credentials.kdbx"), []byte("fixture-vault-password"))
+	secrets, err := vaultfixture.Open(filepath.Join(root, "credentials.kdbx"), []byte("fixture-vault-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
