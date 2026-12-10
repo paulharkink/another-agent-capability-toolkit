@@ -23,6 +23,7 @@ import (
 )
 
 const oldRecordName = "aact-private-inputs-v1"
+const oldKubeconfigName = vault.ClusterInspectorCredentialName
 
 type oldRecord struct {
 	Version int            `json:"version"`
@@ -113,12 +114,16 @@ func run() error {
 		return err
 	}
 	known := map[string]bool{}
+	knownKubeconfigs := map[string]bool{}
 	for key := range keys {
 		if key.Package != "" && key.Target != "" && !key.SharedInstance {
 			known[key.ID()] = true
+			if key.Package == "cluster-inspector" {
+				knownKubeconfigs[key.ID()] = true
+			}
 		}
 	}
-	if err := rejectUnmappedRecords(*vaultPath, password, known); err != nil {
+	if err := rejectUnmappedRecords(*vaultPath, password, known, knownKubeconfigs); err != nil {
 		return err
 	}
 	if err := rejectUnmappedPlaintextRecords(*root, known); err != nil {
@@ -134,10 +139,28 @@ func run() error {
 		bindings              map[string]state.VaultInputBinding
 	}
 	var plan []migrationItem
+	type kubeconfigItem struct {
+		key   state.Key
+		value string
+	}
+	var kubeconfigs []kubeconfigItem
 	destinations := map[string]state.Key{}
 	for key := range keys {
 		if key.Package == "" || key.Target == "" || key.SharedInstance {
 			continue
+		}
+		if key.Package == "cluster-inspector" {
+			value, found, err := secrets.Get(key.ID(), oldKubeconfigName)
+			if err != nil {
+				return err
+			}
+			if found {
+				if len(value) == 0 {
+					return fmt.Errorf("invalid old kubeconfig for %s", key.Target)
+				}
+				kubeconfigs = append(kubeconfigs, kubeconfigItem{key: key, value: string(value)})
+				clear(value)
+			}
 		}
 		encoded, found, err := secrets.Get(key.ID(), oldRecordName)
 		if err != nil {
@@ -159,6 +182,14 @@ func run() error {
 		}
 		destinations[destination] = key
 		plan = append(plan, migrationItem{key: key, path: path, legacyFile: legacyFile, encoded: encoded, plaintext: plaintext, found: found, plaintextFound: plaintextFound})
+	}
+	// Kubeconfigs share a target-scoped destination across source instances.
+	kubeValues := map[string]string{}
+	for _, item := range kubeconfigs {
+		if previous, exists := kubeValues[item.key.Target]; exists && previous != item.value {
+			return fmt.Errorf("conflicting old kubeconfigs for cluster-inspector/%s; no records were migrated", item.key.Target)
+		}
+		kubeValues[item.key.Target] = item.value
 	}
 	// Validate every record and destination before writing any migrated values.
 	for i := range plan {
@@ -219,7 +250,29 @@ func run() error {
 			}
 		}
 	}
-	if len(plan) == 0 {
+	for target, value := range kubeValues {
+		path := vault.ClusterInspectorCredentialEntry(target)
+		fields, err := secrets.EntryFields(path)
+		if err != nil {
+			return err
+		}
+		if existing, ok := fields[vault.ClusterInspectorCredentialField]; ok && existing != value {
+			return fmt.Errorf("destination field conflict for cluster-inspector/%s/kubeconfig", target)
+		}
+		for _, item := range plan {
+			if strings.Join(item.path, "/") == strings.Join(path, "/") {
+				if ordinary, ok := item.record.Values[vault.ClusterInspectorCredentialField]; ok && ordinary != value {
+					return fmt.Errorf("destination field conflict for cluster-inspector/%s/kubeconfig", target)
+				}
+			}
+			for name, ordinary := range item.record.Values {
+				if binding, ok := item.bindings[name]; ok && binding.Path == strings.Join(append(append([]string(nil), path...), vault.ClusterInspectorCredentialField), "/") && ordinary != value {
+					return fmt.Errorf("destination binding conflict for cluster-inspector/%s/kubeconfig", target)
+				}
+			}
+		}
+	}
+	if len(plan) == 0 && len(kubeconfigs) == 0 {
 		return nil
 	}
 	// Only after the entire plan is validated do we open either original for
@@ -256,6 +309,26 @@ func run() error {
 		if item.plaintextFound {
 			if err := os.Remove(item.legacyFile); err != nil {
 				return err
+			}
+		}
+	}
+	for target, value := range kubeValues {
+		path := vault.ClusterInspectorCredentialEntry(target)
+		if err := secrets.SaveEntryFields(path, map[string]any{vault.ClusterInspectorCredentialField: value}, nil); err != nil {
+			return err
+		}
+		fields, err := secrets.EntryFields(path)
+		if err != nil {
+			return err
+		}
+		if fields[vault.ClusterInspectorCredentialField] != value {
+			return fmt.Errorf("cannot verify migrated kubeconfig for cluster-inspector/%s", target)
+		}
+		for _, item := range kubeconfigs {
+			if item.key.Target == target {
+				if err := secrets.Delete(item.key.ID(), oldKubeconfigName); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -350,7 +423,7 @@ func addPackPresetKeys(root string, keys map[state.Key]bool) error {
 	return nil
 }
 
-func rejectUnmappedRecords(path string, password []byte, known map[string]bool) error {
+func rejectUnmappedRecords(path string, password []byte, known, knownKubeconfigs map[string]bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -375,8 +448,12 @@ func rejectUnmappedRecords(path string, password []byte, known map[string]bool) 
 				continue
 			}
 			for k := range group.Entries {
-				if group.Entries[k].GetTitle() == oldRecordName && !known[group.Name] {
+				title := group.Entries[k].GetTitle()
+				if title == oldRecordName && !known[group.Name] {
 					return fmt.Errorf("old Vault record %s has no matching configured instance; migration stopped", group.Name)
+				}
+				if title == oldKubeconfigName && !knownKubeconfigs[group.Name] {
+					return fmt.Errorf("old kubeconfig record %s has no matching configured instance; migration stopped", group.Name)
 				}
 			}
 		}

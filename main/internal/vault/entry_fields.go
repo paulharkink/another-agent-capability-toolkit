@@ -87,20 +87,36 @@ func (s *Store) EntryFields(path []string) (map[string]any, error) {
 
 // SaveEntryFields merges fields in a native KeePass entry and persists them.
 func (s *Store) SaveEntryFields(path []string, values map[string]any, reset []string) error {
+	_, err := s.saveEntryFields(path, values, reset, nil)
+	return err
+}
+
+// CompareAndReplaceEntryField updates a field only if its current value matches.
+func (s *Store) CompareAndReplaceEntryField(path []string, field, expected, value string) (bool, error) {
+	if value == "" {
+		return false, errors.New("replacement vault field must be nonempty")
+	}
+	return s.saveEntryFields(path, map[string]any{field: value}, nil, func(entry *keepass.Entry) bool {
+		current := entry.Get(field)
+		return current != nil && current.Value.Content == expected
+	})
+}
+
+func (s *Store) saveEntryFields(path []string, values map[string]any, reset []string, matches func(*keepass.Entry) bool) (bool, error) {
 	if err := validateEntryPath(path); err != nil {
-		return err
+		return false, err
 	}
 	for name, value := range values {
 		if err := validateNativeField(name); err != nil {
-			return err
+			return false, err
 		}
 		if _, ok := value.(string); !ok {
-			return fmt.Errorf("vault field %q must be a string", name)
+			return false, fmt.Errorf("vault field %q must be a string", name)
 		}
 	}
 	for _, name := range reset {
 		if err := validateNativeField(name); err != nil {
-			return err
+			return false, err
 		}
 	}
 	s.mu.Lock()
@@ -109,21 +125,23 @@ func (s *Store) SaveEntryFields(path []string, values map[string]any, reset []st
 	defer s.pathMu.Unlock()
 	unlock, err := lockVaultFile(s.path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
 	if err := s.refreshLocked(); err != nil {
-		return err
+		return false, err
 	}
 	backup, err := os.ReadFile(s.path)
 	if err != nil {
-		return err
+		return false, err
 	}
+	matched := false
 	err = s.withPlaintextLocked(func() error {
-		entry, err := s.findNativeEntry(path, len(values) > 0)
-		if err != nil || entry == nil {
+		entry, err := s.findNativeEntry(path, matches == nil && len(values) > 0)
+		if err != nil || entry == nil || (matches != nil && !matches(entry)) {
 			return err
 		}
+		matched = true
 		changed := false
 		for _, name := range reset {
 			fields := entry.Values[:0]
@@ -171,16 +189,16 @@ func (s *Store) SaveEntryFields(path []string, values map[string]any, reset []st
 		}
 		return nil
 	})
-	if err != nil {
-		return err
+	if err != nil || (matches != nil && !matched) {
+		return false, err
 	}
 	if err := s.persistLocked(); err != nil {
 		if restoreErr := s.restoreLocked(backup); restoreErr != nil {
-			return errors.Join(err, restoreErr)
+			return false, errors.Join(err, restoreErr)
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return matched, nil
 }
 
 func validateEntryPath(path []string) error {

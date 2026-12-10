@@ -534,6 +534,7 @@ func (a *API) serveEntry(w http.ResponseWriter, r *http.Request, namespace, toke
 		return
 	}
 	fields["Title"] = path[len(path)-1]
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, fields)
 }
 
@@ -585,6 +586,7 @@ func (a *API) servePrivateInput(w http.ResponseWriter, r *http.Request, namespac
 		http.NotFound(w, r)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{"value": value})
 }
 

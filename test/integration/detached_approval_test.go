@@ -54,24 +54,27 @@ func TestDetachedDaemonApprovalAndCredentialScopes(t *testing.T) {
 		}
 	})
 	const mcpLabel = "aact-cluster-inspector-synthetic"
-	token := func(scope, label string) string {
+	token := func(container, label string, entries [][]string, inputs map[string]string) string {
 		t.Helper()
-		value, err := vault.IssueContainerPrivateInputToken(info, control, namespace, []string{scope})
+		value, err := vault.IssueContainerEntryToken(info, control, namespace, entries, inputs)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if label == "" {
-			err = vault.BindContainerToken(info, control, scope, value)
+			err = vault.BindContainerToken(info, control, container, value)
 		} else {
-			err = vault.BindContainerTokenWithLabel(info, control, scope, value, label)
+			err = vault.BindContainerTokenWithLabel(info, control, container, value, label)
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		return value
 	}
-	ordinaryToken := token(vault.NoPrivateInputScope, mcpLabel)
-	inspectorToken := token(vault.ClusterInspectorCredentialName, "")
+	ordinaryToken := token("approval-fixture", mcpLabel, nil, nil)
+	entry := vault.ClusterInspectorCredentialEntry("synthetic")
+	inspectorToken := token("inspector-fixture", "", [][]string{entry}, map[string]string{
+		vault.ClusterInspectorCredentialName: strings.Join(append(entry, vault.ClusterInspectorCredentialField), "/"),
+	})
 	client := publicVaultHTTPClient(t, info)
 	request := func(token, method, path string, body any) (int, []byte) {
 		t.Helper()
@@ -173,7 +176,7 @@ func TestDetachedDaemonApprovalAndCredentialScopes(t *testing.T) {
 	const refreshPath = "/v1/cluster-inspector/credential"
 	const tokenRecord = `{"mode":"token","kubeconfig":{"clusters":[{"name":"cluster","cluster":{"server":"https://synthetic.test"}}],"users":[{"name":"account","user":{"token":"old-fixture-token"}}]}}`
 	updated := strings.Replace(tokenRecord, "old-fixture-token", "new-fixture-token", 1)
-	if err := store.Put(namespace, vault.ClusterInspectorCredentialName, []byte(tokenRecord)); err != nil {
+	if err := store.SaveEntryFields(entry, map[string]any{vault.ClusterInspectorCredentialField: tokenRecord}, nil); err != nil {
 		t.Fatal(err)
 	}
 	refresh := map[string]string{"previous_value": tokenRecord, "value": updated}
@@ -208,4 +211,7 @@ func TestDetachedDaemonApprovalAndCredentialScopes(t *testing.T) {
 		t.Fatalf("daemon restart invalidated the container handoff address: %s to %s", previousAddress, info.APIAddress)
 	}
 	wait(submit(), approval.Approved)
+	if code, body := request(inspectorToken, http.MethodGet, credentialPath, nil); code != http.StatusOK || !bytes.Contains(body, []byte("new-fixture-token")) {
+		t.Fatalf("restarted daemon did not load the refreshed credential and its access: %d", code)
+	}
 }

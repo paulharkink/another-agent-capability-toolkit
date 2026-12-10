@@ -13,7 +13,6 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/process"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/versioninfo"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 	"io"
@@ -818,10 +817,10 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
 		}
 		spec.VaultNamespaceID, spec.VaultHandoffEnabled = key.ID(), true
-		if spec.VaultSecretInputs == nil {
-			spec.VaultSecretInputs = make(map[string]string)
+		spec.VaultEntryPaths, spec.VaultInputPaths, err = s.clusterInspectorVaultAccess(key)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
 		}
-		spec.VaultSecretInputs["CLUSTER_INSPECTOR_KUBECONFIG"] = vault.ClusterInspectorCredentialName
 		if spec.NoNewPrivileges {
 			spec.Mounts = spec.Mounts[:len(spec.Mounts)-1]
 		}
