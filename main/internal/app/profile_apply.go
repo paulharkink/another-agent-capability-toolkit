@@ -34,8 +34,12 @@ type AdapterProvider interface {
 }
 type InstanceRequest struct {
 	Ref                                  config.InstanceRef
+	InstanceOnly                         bool
 	Inputs                               map[string]any
+	Generated                            map[string]any
+	GeneratedSkill                       string
 	ActiveInputGroups                    map[string]string
+	SharedApprovals                      map[string]viewmodel.SharedInputApproval
 	ResetInputs, ItemIDs, DestinationIDs []string
 	DefaultSelection                     bool
 	Interactive, SkillsOnly              bool
@@ -227,7 +231,7 @@ func (s *Service) loadInstance(ref config.InstanceRef) (catalog.Package, config.
 		return p, config.Instance{}, state.Key{}, invalid(fmt.Errorf("Capability Pack %q is not selected", ref.PackID))
 	}
 	ref.PackID = s.Source.ID
-	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && ref.Name != "" && ref.Name != "default" {
+	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared" && ref.Name != "" && ref.Name != "default" {
 		return p, config.Instance{}, state.Key{}, invalid(errors.New("zero-input skill capabilities use the single default instance"))
 	}
 	if ref.Name == "" {
@@ -267,7 +271,7 @@ func (s *Service) loadInstance(ref config.InstanceRef) (catalog.Package, config.
 	// A skill-only capability with no inputs has no instance configuration to
 	// create. Allow its default instance reference to be used as a transient
 	// setup request instead of requiring a fabricated TOML file.
-	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 {
+	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared" {
 		return p, config.Instance{Ref: ref, Raw: map[string]any{}}, key, nil
 	}
 	return p, instance, key, invalid(err)
@@ -277,7 +281,7 @@ func (s *Service) instancesForCapability(id string) ([]config.Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p, packageErr := s.packageByID(id); packageErr == nil && p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 {
+	if p, packageErr := s.packageByID(id); packageErr == nil && p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared" {
 		// A plain skill has one ordinary default Capability Instance, even if
 		// stale TOMLs or state records from older versions name other targets.
 		instances = []config.Instance{{Ref: config.InstanceRef{PackID: s.Source.ID, CapabilityID: id, Name: "default"}, Raw: map[string]any{}}}
@@ -288,7 +292,7 @@ func (s *Service) instancesForCapability(id string) ([]config.Instance, error) {
 		return nil, err
 	}
 	for _, r := range records {
-		if r.Key.Source != s.Source.ID || r.Key.Package != id || !r.Local || r.Key.MCP != "" || r.Key.MCPDefinition != "" {
+		if r.Key.Source != s.Source.ID || r.Key.Package != id || !r.Local || r.Key.SharedInstance || r.Key.MCP != "" || r.Key.MCPDefinition != "" {
 			continue
 		}
 		found := false
@@ -304,6 +308,34 @@ func (s *Service) instancesForCapability(id string) ([]config.Instance, error) {
 	slices.SortFunc(instances, func(a, b config.Instance) int { return strings.Compare(a.Ref.Name, b.Ref.Name) })
 	return instances, nil
 }
+
+// CreateSharedInstance creates the one capability-wide instance separately
+// from its targets. Its stable name is the capability ID.
+func (s *Service) CreateSharedInstance(ctx context.Context, capabilityID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := s.packageByID(capabilityID)
+	if err != nil {
+		return err
+	}
+	if p.InstanceMapping() != "shared" {
+		return invalid(errors.New("capability does not use a shared instance"))
+	}
+	key := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+	return s.Store.WithLock(ctx, func() error {
+		records, err := s.Store.Instances()
+		if err != nil {
+			return err
+		}
+		for _, record := range records {
+			if record.Key == key {
+				return invalid(fmt.Errorf("instance %q already exists", p.ID))
+			}
+		}
+		return s.Store.RecordInstance(state.InstanceRecord{Key: key, Name: p.ID, Local: true})
+	})
+}
 func (s *Service) CreateInstance(ctx context.Context, ref config.InstanceRef) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -315,20 +347,14 @@ func (s *Service) CreateInstance(ctx context.Context, ref config.InstanceRef) er
 	if err != nil {
 		return err
 	}
-	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 {
+	if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared" {
 		return invalid(errors.New("zero-input skill capabilities use one default instance and cannot create another instance"))
 	}
 	if !config.ValidInstanceName(ref.Name) {
 		return invalid(fmt.Errorf("invalid instance name %q", ref.Name))
 	}
-	existing, err := s.instancesForCapability(ref.CapabilityID)
-	if err != nil {
-		return err
-	}
-	for _, p := range existing {
-		if p.Ref.Name == ref.Name {
-			return invalid(fmt.Errorf("instance %q already exists", ref.Name))
-		}
+	if p.TargetNameReserved(ref.Name) {
+		return invalid(fmt.Errorf("target name %q is reserved by capability %q", ref.Name, p.ID))
 	}
 	key, err := s.Store.ResolveInstanceKey(s.Source.ID, ref.CapabilityID, ref.Name)
 	if err != nil {
@@ -338,6 +364,34 @@ func (s *Service) CreateInstance(ctx context.Context, ref config.InstanceRef) er
 		return err
 	}
 	return s.Store.WithLock(ctx, func() error {
+		existing, err := s.instancesForCapability(ref.CapabilityID)
+		if err != nil {
+			return err
+		}
+		for _, instance := range existing {
+			if instance.Ref.Name == ref.Name {
+				return invalid(fmt.Errorf("instance %q already exists", ref.Name))
+			}
+		}
+		if p.HasSkill() && !p.HasMCP() && len(p.Plugins) == 0 && p.InstanceMapping() != "shared" && len(existing) != 0 {
+			return invalid(errors.New("skill-only capabilities can have only one instance"))
+		}
+		if p.InstanceMapping() == "shared" {
+			records, err := s.Store.Instances()
+			if err != nil {
+				return err
+			}
+			found := false
+			for _, record := range records {
+				if record.Key == sharedInputKey(key) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return invalid(errors.New("create the shared instance before adding a target"))
+			}
+		}
 		return s.Store.RecordInstance(state.InstanceRecord{Key: key, Name: ref.Name, Local: true})
 	})
 }
@@ -354,6 +408,19 @@ func (s *Service) instanceValuesForPreview(p catalog.Package, pr config.Instance
 }
 
 func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr config.Instance, key state.Key, q InstanceRequest, allowIncomplete bool) (catalog.Package, config.Instance, map[string]any, map[string]any, error) {
+	if p.InstanceMapping() == "shared" {
+		pr.Raw = withoutTargetInstanceInputs(p, pr.Raw)
+		policy := make(map[string]string, len(pr.InputPolicy))
+		for name, value := range pr.InputPolicy {
+			policy[name] = value
+		}
+		for _, input := range p.Inputs {
+			if input.Scope == "instance" {
+				delete(policy, input.Name)
+			}
+		}
+		pr.InputPolicy = policy
+	}
 	known := map[string]bool{}
 	for _, d := range p.Inputs {
 		known[d.Name] = true
@@ -367,8 +434,27 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	if err != nil {
 		return p, pr, nil, nil, err
 	}
-	privateSecrets, err := s.Store.SecretInputs(key)
+	saved, err = s.instanceAnswers(p, key, saved)
 	if err != nil {
+		return p, pr, nil, nil, err
+	}
+	bindings, err := s.Store.VaultInputBindings(key)
+	if err != nil {
+		return p, pr, nil, nil, err
+	}
+	bindings, _, err = resolveVaultInputBindings(key, p, bindings)
+	if err != nil {
+		return p, pr, nil, nil, err
+	}
+	privateSecrets, err := s.Store.SecretInputsWithBindings(key, bindings)
+	if err != nil {
+		return p, pr, nil, nil, err
+	}
+	privateSecrets, err = s.instanceSecrets(p, key, privateSecrets)
+	if err != nil {
+		return p, pr, nil, nil, err
+	}
+	if err := decodeVaultLists(p, privateSecrets); err != nil {
 		return p, pr, nil, nil, err
 	}
 	resetInputs := make(map[string]bool, len(q.ResetInputs))
@@ -376,7 +462,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 		resetInputs[name] = true
 	}
 	for _, definition := range p.Inputs {
-		if definition.Type != "secret" {
+		if !vaultBackedInput(definition) {
 			continue
 		}
 		selectedExternalSource := false
@@ -397,7 +483,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 		if value, exists := privateSecrets[definition.Name]; exists && !selectedExternalSource {
 			saved[definition.Name] = value
 		}
-		if !resetInputs[definition.Name] && blankSecretValue(q.Inputs[definition.Name]) {
+		if definition.Type == "secret" && !resetInputs[definition.Name] && blankSecretValue(q.Inputs[definition.Name]) {
 			// A blank password field means leave the saved credential alone.
 			if _, submitted := q.Inputs[definition.Name]; submitted {
 				copyInputs := make(map[string]any, len(q.Inputs))
@@ -471,7 +557,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	if err != nil {
 		return p, pr, nil, nil, invalid(err)
 	}
-	inputDefs, err := catalog.ResolveInputDefinitions(p, seed)
+	inputDefs, err := catalog.ResolveInputDefinitions(p, seed, pr.Ref.Name)
 	if err != nil {
 		return p, pr, nil, nil, invalid(err)
 	}
@@ -489,6 +575,14 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	pr, err = config.ResolveExpressions(pr, seed, p.Inputs)
 	if err != nil {
 		return p, pr, nil, nil, invalid(err)
+	}
+	if p.InstanceMapping() == "shared" {
+		pr.Raw = withoutTargetInstanceInputs(p, pr.Raw)
+		for _, input := range p.Inputs {
+			if input.Scope == "instance" {
+				delete(pr.InputPolicy, input.Name)
+			}
+		}
 	}
 	layers[2], err = config.ResolveInputPaths(p.Inputs, pr.Raw, files[2])
 	if err != nil {
@@ -531,7 +625,15 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	if err != nil {
 		return p, pr, nil, inherited, invalid(err)
 	}
-	resolvedPackage, resolveErr := catalog.ResolveExpressions(p, values)
+	if p.InstanceMapping() == "shared" {
+		pr.Raw = withoutTargetInstanceInputs(p, pr.Raw)
+		for _, input := range p.Inputs {
+			if input.Scope == "instance" {
+				delete(pr.InputPolicy, input.Name)
+			}
+		}
+	}
+	resolvedPackage, resolveErr := catalog.ResolveExpressions(p, values, pr.Ref.Name)
 	if resolveErr != nil {
 		// Previews must render required controls before runtime expressions have
 		// all their inputs. Apply remains strict and reports the CEL diagnostic.
@@ -774,6 +876,62 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 	if err != nil {
 		return viewmodel.SetupPreview{}, err
 	}
+	return s.previewLoadedInstance(ctx, q, p, pr, key)
+}
+
+func (s *Service) loadSharedInstance(ctx context.Context, capabilityID string) (catalog.Package, config.Instance, state.Key, error) {
+	if err := ctx.Err(); err != nil {
+		return catalog.Package{}, config.Instance{}, state.Key{}, err
+	}
+	p, err := s.packageByID(capabilityID)
+	if err != nil {
+		return catalog.Package{}, config.Instance{}, state.Key{}, err
+	}
+	if p.InstanceMapping() != "shared" {
+		return catalog.Package{}, config.Instance{}, state.Key{}, invalid(errors.New("capability does not use a shared instance"))
+	}
+	key := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+	records, err := s.Store.Instances()
+	if err != nil {
+		return catalog.Package{}, config.Instance{}, state.Key{}, err
+	}
+	found := false
+	for _, record := range records {
+		if record.Key == key {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return catalog.Package{}, config.Instance{}, state.Key{}, invalid(errors.New("shared instance has not been created"))
+	}
+	instanceInputs := []catalog.Input{}
+	for _, input := range p.Inputs {
+		if input.Scope == "instance" {
+			instanceInputs = append(instanceInputs, input)
+		}
+	}
+	// Retain the instance declarations for the normal expression resolver,
+	// while removing inputs belonging to targets that do not exist yet.
+	manifest, _ := cloneExpressionTree(p.RawManifest).(map[string]any)
+	delete(manifest, "inputs")
+	delete(manifest, "shared")
+	delete(manifest, "target")
+	p.Inputs, p.RawManifest, p.Target, p.Shared, p.UI = instanceInputs, manifest, nil, nil, nil
+	ref := config.InstanceRef{PackID: s.Source.ID, CapabilityID: p.ID, Name: p.ID}
+	pr := config.Instance{Ref: ref, Raw: map[string]any{}}
+	return p, pr, key, nil
+}
+
+func (s *Service) PreviewSharedInstance(ctx context.Context, capabilityID string) (viewmodel.SetupPreview, error) {
+	p, pr, key, err := s.loadSharedInstance(ctx, capabilityID)
+	if err != nil {
+		return viewmodel.SetupPreview{}, err
+	}
+	return s.previewLoadedInstance(ctx, InstanceRequest{Ref: pr.Ref, InstanceOnly: true}, p, pr, key)
+}
+
+func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, p catalog.Package, pr config.Instance, key state.Key) (viewmodel.SetupPreview, error) {
 	p, pr, values, inherited, err := s.instanceValuesForPreview(p, pr, key, q)
 	credentialState, credentialNote := s.credentialObservation(p, key)
 	mcpDefinitions := p.MCPDefinitions()
@@ -799,6 +957,11 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 	preview.ActiveInputGroups = effectiveActiveInputGroups(p.Inputs, values, fixed, q.ActiveInputGroups, storedGroups)
 	if p.UI != nil {
 		preview.Sections = p.UI.Sections
+		preview.UI = p.UI
+		preview.TableEdits, err = s.Store.TableEdits(key)
+		if err != nil {
+			return preview, err
+		}
 		preview.HasManifestUI = len(p.UI.Sections) > 0
 	}
 	if pr.Path != "" {
@@ -830,9 +993,31 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 	} else {
 		preview.ValidationIssues = append(preview.ValidationIssues, e.Error())
 	}
-	saved, _ := s.Store.Answers(key)
-	privateSecrets, err := s.Store.SecretInputs(key)
+	saved, err := s.Store.Answers(key)
 	if err != nil {
+		return preview, err
+	}
+	saved, err = s.instanceAnswers(p, key, saved)
+	if err != nil {
+		return preview, err
+	}
+	previewBindings, err := s.Store.VaultInputBindings(key)
+	if err != nil {
+		return preview, err
+	}
+	previewBindings, _, err = resolveVaultInputBindings(key, p, previewBindings)
+	if err != nil {
+		return preview, err
+	}
+	privateSecrets, err := s.Store.SecretInputsWithBindings(key, previewBindings)
+	if err != nil {
+		return preview, err
+	}
+	privateSecrets, err = s.instanceSecrets(p, key, privateSecrets)
+	if err != nil {
+		return preview, err
+	}
+	if err := decodeVaultLists(p, privateSecrets); err != nil {
 		return preview, err
 	}
 	for _, def := range p.Inputs {
@@ -876,6 +1061,10 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 		}
 		ui := s.Source.PackageUI[p.ID]
 		input := viewmodel.SetupInput{Definition: def, Value: v, HasValue: ok, Editable: editable, Provenance: provenance, ProvenancePath: pr.Path, InheritedValue: iv, HasInheritedValue: iok, InheritedOrigin: origin, InheritedPath: pr.Path, Hidden: slices.Contains(ui.HideInputs, def.Name), HiddenChoices: append([]string(nil), ui.HideChoices[def.Name]...)}
+		if def.Shared {
+			input.SharedPath = previewBindings[def.Name].RequestedSharedPath
+			input.SharedApproved = previewBindings[def.Name].SharedApproved
+		}
 		if def.Type == "secret" {
 			if secret, stored := privateSecrets[def.Name]; stored && hasSecretValue(secret) {
 				input.SecretSaved = true
@@ -887,10 +1076,14 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 		preview.Inputs = append(preview.Inputs, input)
 	}
 	records, _ := s.Store.Instances()
+	selectionKey := key
+	if p.InstanceMapping() == "shared" {
+		selectionKey = sharedInputKey(key)
+	}
 	ids := q.ItemIDs
 	defaultSelection := q.DefaultSelection
 	for _, r := range records {
-		if r.Key == key && r.Selection != nil && ids == nil {
+		if r.Key == selectionKey && r.Selection != nil && ids == nil {
 			defaultSelection = r.Selection.DefaultSelection
 			if !defaultSelection {
 				ids = normalizePersistedItemIDs(p, r.Selection.ItemIDs)
@@ -922,7 +1115,7 @@ func (s *Service) PreviewInstance(ctx context.Context, q InstanceRequest) (viewm
 	destinationIDs := q.DestinationIDs
 	hadSelection := false
 	for _, record := range records {
-		if record.Key == key && record.Selection != nil {
+		if record.Key == selectionKey && record.Selection != nil {
 			hadSelection = true
 			if destinationIDs == nil {
 				destinationIDs = record.Selection.DestinationIDs
@@ -1111,7 +1304,11 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	var key state.Key
 	var values map[string]any
 	if q.observedForeign == nil {
-		p, pr, key, err = s.loadInstance(q.Ref)
+		if q.InstanceOnly {
+			p, pr, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+		} else {
+			p, pr, key, err = s.loadInstance(q.Ref)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -1318,6 +1515,16 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			plugins[v] = true
 		}
 	}
+	publishOneSkill := q.Generated != nil && q.GeneratedSkill != ""
+	if publishOneSkill {
+		if !skills[q.GeneratedSkill] {
+			return out, invalid(fmt.Errorf("skill %q is not selected for agent access", q.GeneratedSkill))
+		}
+		skills = map[string]bool{q.GeneratedSkill: true}
+		mcps = map[string]bool{}
+		plugins = map[string]bool{}
+		q.ExternalURLs = nil
+	}
 	if q.observedForeign != nil {
 		for name := range q.ExternalURLs {
 			if !mcps[name] {
@@ -1359,10 +1566,11 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			}
 		}
 	}
-	if len(items) > 0 && len(destIDs) == 0 && q.DestinationIDs == nil {
+	allowEmptySkillSave := p.HasSkill() && !p.HasMCP() && len(p.Plugins) == 0 && len(p.Inputs) == 0 && !q.Uninstall
+	if len(items) > 0 && len(destIDs) == 0 && q.DestinationIDs == nil && !allowEmptySkillSave {
 		return out, invalid(errors.New("select an agent destination"))
 	}
-	if len(items) > 0 && len(destIDs) == 0 && q.DestinationIDs != nil && !q.Uninstall {
+	if len(items) > 0 && len(destIDs) == 0 && q.DestinationIDs != nil && !q.Uninstall && !allowEmptySkillSave {
 		return out, invalid(errors.New("Install requires at least one agent; use Uninstall to remove registrations"))
 	}
 	adapters := map[string]agents.Adapter{}
@@ -1457,6 +1665,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	}
 	previousAnswers := map[string]any{}
 	previousSecrets := map[string]any{}
+	previousBindings := map[string]state.VaultInputBinding{}
 	if !q.InstallOnly {
 		out.Step = "save"
 		reportOperationStep(ctx, out.Step)
@@ -1464,7 +1673,19 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		if err != nil {
 			return out, err
 		}
+		previousAnswers, err = s.instanceAnswers(p, key, previousAnswers)
+		if err != nil {
+			return out, err
+		}
 		previousSecrets, err = s.Store.SecretInputs(key)
+		if err != nil {
+			return out, err
+		}
+		previousSecrets, err = s.instanceSecrets(p, key, previousSecrets)
+		if err != nil {
+			return out, err
+		}
+		previousBindings, err = s.Store.VaultInputBindings(key)
 		if err != nil {
 			return out, err
 		}
@@ -1479,14 +1700,19 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		return out, err
 	}
 	if !q.InstallOnly {
+		bindingSnapshot, snapshotErr := s.snapshotVaultBindings(p, key)
+		if snapshotErr != nil {
+			return out, snapshotErr
+		}
 		err = func() error {
-			if e := s.saveAnswersWithActiveGroups(key, p, values, q.SkillsOnly, q.ResetInputs, activeGroups); e != nil {
-				return e
+			if e := s.saveAnswersWithActiveGroups(key, p, values, q.SkillsOnly, q.ResetInputs, activeGroups, q.SharedApprovals, q.Inputs); e != nil {
+				return errors.Join(e, s.restoreVaultBindings(bindingSnapshot))
 			}
 			if e := s.Store.RecordInstance(state.ProfileRecord{Key: key, Name: pr.Ref.Name, Local: local, Selection: &state.ProfileSelection{ItemIDs: selected, DestinationIDs: destIDs, DefaultSelection: defaultSelection}}); e != nil {
-				answersErr := s.Store.SaveAnswersWithActiveInputGroups(key, previousAnswers, previousGroups)
-				secretsErr := restoreSecretInputs(s.Store, key, p.Inputs, previousSecrets)
-				return errors.Join(e, answersErr, secretsErr)
+				bindingsErr := s.restoreVaultBindings(bindingSnapshot)
+				answersErr := s.saveScopedAnswers(p, key, previousAnswers, previousGroups)
+				secretsErr := s.restoreSecretInputs(key, p, previousSecrets)
+				return errors.Join(e, bindingsErr, answersErr, secretsErr)
 			}
 			return nil
 		}()
@@ -1494,6 +1720,14 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			return out, err
 		}
 		out.Saved = true
+		if err = s.refreshRunningVaultAccess(ctx, p, key, previousBindings); err != nil {
+			restoreErr := s.restoreVaultBindings(bindingSnapshot)
+			if restoreErr == nil {
+				restoreErr = s.refreshRunningVaultAccess(ctx, p, key, previousBindings)
+			}
+			out.Saved = false
+			return out, errors.Join(fmt.Errorf("running Vault access could not be updated; shared access changes were not saved: %w", err), restoreErr)
+		}
 	} else if q.observedForeign == nil {
 		if err = s.Store.RecordInstance(state.ProfileRecord{Key: key, Name: pr.Ref.Name, Local: local, Selection: &state.ProfileSelection{ItemIDs: selected, DestinationIDs: destIDs, DefaultSelection: defaultSelection}}); err != nil {
 			return out, err
@@ -1521,9 +1755,23 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 				return out, invalid(e)
 			}
 		}
-		stage, e := renderer.StageSkill(ctx, p, skill, values, pr, s.Store.GeneratedDir(key))
+		skillRenderer := renderer
+		if q.GeneratedSkill == "" || q.GeneratedSkill == skill.Name {
+			skillRenderer.Generated = q.Generated
+		}
+		stage, e := skillRenderer.StageSkill(ctx, p, skill, values, pr, s.Store.GeneratedDir(key))
 		if e != nil {
 			return out, e
+		}
+		if q.Generated == nil && s.hasSkillReader(p.ID, skill.Name) {
+			if e := s.publishSkillReaderArtifact(ctx, key, skill.Name, stage); e != nil {
+				os.RemoveAll(stage)
+				return out, e
+			}
+		}
+		if len(destIDs) == 0 {
+			os.RemoveAll(stage)
+			continue
 		}
 		published := filepath.Join(filepath.Dir(stage), "output-"+strings.TrimPrefix(filepath.Base(stage), ".aact-stage-"))
 		if e = render.Publish(stage, published); e != nil {
@@ -1816,7 +2064,14 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		return 0
 	})
 	for _, row := range old {
-		if !sameCapabilityKey(row.Key, key) || row.Component == "runtime" {
+		if publishOneSkill {
+			continue
+		}
+		belongs := sameCapabilityKey(row.Key, key)
+		if p.InstanceMapping() == "shared" && row.Key.SharedInstance && row.Key.Source == key.Source && row.Key.Package == key.Package {
+			belongs = true
+		}
+		if !belongs || row.Component == "runtime" {
 			continue
 		}
 		want := slices.Contains(destIDs, row.AgentID)

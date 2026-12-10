@@ -1,338 +1,260 @@
 package state
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 )
 
-const secretInputsVaultKey = "aact-private-inputs-v1"
+// nativeSecretBackend stores inputs as named KeePass entry fields.
+type nativeSecretBackend interface {
+	EntryFields([]string) (map[string]any, error)
+	SaveEntryFields([]string, map[string]any, []string) error
+	EntryRevision([]string) (string, error)
+}
 
-// MigrateLegacySecretInputs moves all existing form-secret records into the
-// attached vault. Each plaintext source is removed only after its encrypted
-// copy has been stored successfully.
-func (s *Store) MigrateLegacySecretInputs() error {
+func defaultInputEntry(k Key) []string {
+	if k.SharedInstance {
+		return []string{k.Package, "instance", k.Package}
+	}
+	return []string{k.Package, "target", k.Target}
+}
+
+func (s *Store) SecretInputs(k Key) (map[string]any, error) {
+	return s.SecretInputsWithBindings(k, nil)
+}
+
+func (s *Store) SecretInputsWithBindings(k Key, bindings map[string]VaultInputBinding) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.secretBackend == nil {
+		return map[string]any{}, nil
+	}
+	backend, ok := s.secretBackend.(nativeSecretBackend)
+	if !ok {
+		return nil, errors.New("vault does not support native entry fields")
+	}
+	values, err := backend.EntryFields(defaultInputEntry(k))
+	if values == nil && err == nil {
+		values = map[string]any{}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if bindings == nil {
+		record, err := s.readAnswerRecord(k)
+		if err != nil {
+			return nil, err
+		}
+		bindings = record.VaultInputBindings
+	}
+	for name, binding := range bindings {
+		entry, field, err := bindingPath(k, binding)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := backend.EntryFields(entry)
+		if err != nil {
+			return nil, err
+		}
+		delete(values, name)
+		if value, exists := fields[field]; exists {
+			values[name] = value
+		}
+	}
+	return values, err
+}
+
+func (s *Store) SecretInputsRevision(k Key) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.secretBackend == nil {
+		return "", nil
+	}
+	backend, ok := s.secretBackend.(nativeSecretBackend)
+	if !ok {
+		return "", errors.New("vault does not support native entry fields")
+	}
+	record, err := s.readAnswerRecord(k)
+	if err != nil {
+		return "", err
+	}
+	defaultPath := defaultInputEntry(k)
+	paths := map[string][]string{strings.Join(defaultPath, "/"): defaultPath}
+	for _, binding := range record.VaultInputBindings {
+		entry, _, err := bindingPath(k, binding)
+		if err != nil {
+			return "", err
+		}
+		paths[strings.Join(entry, "/")] = entry
+	}
+	keys := make([]string, 0, len(paths))
+	for path := range paths {
+		keys = append(keys, path)
+	}
+	sort.Strings(keys)
+	if len(keys) == 1 {
+		return backend.EntryRevision(paths[keys[0]])
+	}
+	hash := sha256.New()
+	anyRevision := false
+	for _, path := range keys {
+		revision, err := backend.EntryRevision(paths[path])
+		if err != nil {
+			return "", err
+		}
+		if revision != "" {
+			anyRevision = true
+		}
+		hash.Write([]byte(path))
+		hash.Write([]byte{0})
+		hash.Write([]byte(revision))
+		hash.Write([]byte{0})
+	}
+	if !anyRevision {
+		return "", nil
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func (s *Store) SaveSecretInputs(k Key, submitted map[string]any, resetNames []string) error {
 	if s.readonly {
 		return ErrReadOnly
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.secretBackend == nil {
-		return errors.New("encrypted secret backend is not attached")
+		if len(submitted) == 0 && len(resetNames) == 0 {
+			return nil
+		}
+		return errors.New("secret inputs require an unlocked vault")
 	}
-	paths := map[string]string{}
-	instancesRoot := filepath.Join(s.root, "instances")
-	instances, err := os.ReadDir(instancesRoot)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	backend, ok := s.secretBackend.(nativeSecretBackend)
+	if !ok {
+		return errors.New("vault does not support native entry fields")
+	}
+	record, err := s.readAnswerRecord(k)
+	if err != nil {
 		return err
 	}
-	for _, instance := range instances {
-		if !instance.IsDir() || !validSecretNamespace(instance.Name()) {
-			continue
-		}
-		paths[instance.Name()] = filepath.Join(instancesRoot, instance.Name(), "auth", "aact-private-inputs.json")
+	type change struct {
+		path   []string
+		values map[string]any
+		reset  []string
 	}
-	var aliases map[string]string
-	if err := readJSON(filepath.Join(s.root, "manager", "auth-aliases.json"), &aliases); err == nil {
-		for namespace, path := range aliases {
-			if validSecretNamespace(namespace) {
-				paths[namespace] = filepath.Join(path, "aact-private-inputs.json")
+	changes := map[string]*change{}
+	entryFor := func(name string) (*change, string, error) {
+		entry, field := defaultInputEntry(k), name
+		if binding, exists := record.VaultInputBindings[name]; exists {
+			var err error
+			entry, field, err = bindingPath(k, binding)
+			if err != nil {
+				return nil, "", err
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for namespace, path := range paths {
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		path := strings.Join(entry, "/")
+		if changes[path] == nil {
+			changes[path] = &change{path: entry, values: map[string]any{}}
 		}
+		return changes[path], field, nil
+	}
+	for name, value := range submitted {
+		change, field, err := entryFor(name)
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("legacy private input file is not regular: %s", path)
-		}
-		// A prior migration may have stored the encrypted copy and failed before
-		// deleting this plaintext file. Never let a stale retry overwrite the
-		// vault record; when the encrypted value exists, it is authoritative.
-		if _, found, err := s.secretBackend.Get(namespace, secretInputsVaultKey); err != nil {
-			return err
-		} else if found {
-			if err := os.Remove(path); err != nil {
-				return err
+		// KeePass fields contain text. Input resolution already converts these
+		// scalar strings back to the type declared in the manifest.
+		if value != nil {
+			switch reflect.ValueOf(value).Kind() {
+			case reflect.Slice, reflect.Array:
+				encoded, err := json.Marshal(value)
+				if err != nil {
+					return fmt.Errorf("encode vault input %s: %w", name, err)
+				}
+				value = string(encoded)
+			case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+				reflect.Float32, reflect.Float64:
+				value = fmt.Sprint(value)
 			}
-			continue
 		}
-		var record secretInputRecord
-		if err := readJSON(path, &record); err != nil {
-			return err
-		}
-		if record.Version != 1 {
-			return fmt.Errorf("unsupported private input state version %d", record.Version)
-		}
-		if record.Values == nil {
-			record.Values = map[string]any{}
-		}
-		encoded, err := json.Marshal(record)
+		change.values[field] = value
+	}
+	for _, name := range resetNames {
+		change, field, err := entryFor(name)
 		if err != nil {
 			return err
 		}
-		if err := s.secretBackend.Put(namespace, secretInputsVaultKey, encoded); err != nil {
-			return err
-		}
-		if err := os.Remove(path); err != nil {
+		change.reset = append(change.reset, field)
+	}
+	paths := make([]string, 0, len(changes))
+	for path := range changes {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		change := changes[path]
+		if err := backend.SaveEntryFields(change.path, change.values, change.reset); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validSecretNamespace(namespace string) bool {
-	if len(namespace) != 64 {
-		return false
+func bindingPath(k Key, binding VaultInputBinding) ([]string, string, error) {
+	parts := strings.Split(binding.Path, "/")
+	shared := len(parts) > 0 && parts[0] == "shared" && binding.SharedApproved && binding.RequestedSharedPath == binding.Path
+	if len(parts) < 3 || (!shared && (parts[0] != k.Package || parts[0] == "shared")) {
+		return nil, "", errors.New("vault binding is outside the capability's private area")
 	}
-	decoded, err := hex.DecodeString(namespace)
-	return err == nil && len(decoded) == 32 && namespace == strings.ToLower(namespace)
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\\x00") {
+			return nil, "", errors.New("invalid vault binding path")
+		}
+	}
+	return parts[:len(parts)-1], parts[len(parts)-1], nil
 }
 
-type secretInputRecord struct {
-	Version  int            `json:"version"`
-	Revision string         `json:"revision,omitempty"`
-	Values   map[string]any `json:"values"`
-}
-
-// SecretInputs returns secret form inputs stored separately from ordinary
-// answer state. The AACT-owned file lives in this instance's private
-// authentication dir, alongside runtime-owned state without sharing its names.
-func (s *Store) SecretInputs(k Key) (map[string]any, error) {
-	path := filepath.Join(s.AuthDir(k), "aact-private-inputs.json")
+// VaultEntriesForInputs resolves saved private input references for a runtime.
+func (s *Store) VaultEntriesForInputs(k Key, names []string) ([][]string, map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.secretBackend != nil {
-		return s.secretInputsFromVaultLocked(k, path)
-	}
-	var record secretInputRecord
-	err := readJSON(path, &record)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]any{}, nil
-	}
+	record, err := s.readAnswerRecord(k)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if record.Version != 1 {
-		return nil, fmt.Errorf("unsupported private input state version %d", record.Version)
-	}
-	if record.Values == nil {
-		record.Values = map[string]any{}
-	}
-	return record.Values, nil
-}
-
-// SecretInputsRevision returns an opaque, non-secret revision that changes
-// when the saved private input values change. Runtime specs can use it to
-// restart consumers after credential rotation without exposing credentials or
-// credential hashes in Docker configuration.
-func (s *Store) SecretInputsRevision(k Key) (string, error) {
-	path := filepath.Join(s.AuthDir(k), "aact-private-inputs.json")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.secretInputsRevisionLocked(k, path)
-}
-
-func (s *Store) secretInputsRevisionLocked(k Key, path string) (string, error) {
-	var record secretInputRecord
-	if s.secretBackend != nil {
-		encoded, found, err := s.secretBackend.Get(k.ID(), secretInputsVaultKey)
+	entries := map[string][]string{}
+	paths := make(map[string]string, len(names))
+	for _, name := range names {
+		path := strings.Join(append(defaultInputEntry(k), name), "/")
+		if binding, exists := record.VaultInputBindings[name]; exists {
+			path = binding.Path
+		}
+		binding := VaultInputBinding{Path: path}
+		if saved, exists := record.VaultInputBindings[name]; exists {
+			binding = saved
+		}
+		entry, _, err := bindingPath(k, binding)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
-		if found {
-			if err := json.Unmarshal(encoded, &record); err != nil {
-				return "", fmt.Errorf("decode encrypted private input state: %w", err)
-			}
-		} else {
-			if err := readJSON(path, &record); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", err
-			}
-		}
-	} else if err := readJSON(path, &record); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		entries[strings.Join(entry, "/")] = entry
+		paths[name] = path
 	}
-	if record.Version != 0 && record.Version != 1 {
-		return "", fmt.Errorf("unsupported private input state version %d", record.Version)
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
 	}
-	return record.Revision, nil
-}
-
-func newSecretInputsRevision() (string, error) {
-	value := make([]byte, 16)
-	if _, err := rand.Read(value); err != nil {
-		return "", fmt.Errorf("create private input revision: %w", err)
+	sort.Strings(keys)
+	result := make([][]string, 0, len(keys))
+	for _, key := range keys {
+		result = append(result, entries[key])
 	}
-	return hex.EncodeToString(value), nil
-}
-
-func copySecretInputValues(values map[string]any) map[string]any {
-	copy := make(map[string]any, len(values))
-	for key, value := range values {
-		copy[key] = value
-	}
-	return copy
-}
-
-// SaveSecretInputs merges the submitted secret fields into this instance's
-// private input store. Omitted and blank values preserve existing credentials;
-// callers clear a value explicitly through resetNames.
-func (s *Store) SaveSecretInputs(k Key, submitted map[string]any, resetNames []string) error {
-	if s.readonly {
-		return ErrReadOnly
-	}
-	if _, err := s.EnsureAuthDir(k); err != nil {
-		return err
-	}
-	path := filepath.Join(s.AuthDir(k), "aact-private-inputs.json")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.secretBackend != nil {
-		revision, err := s.secretInputsRevisionLocked(k, path)
-		if err != nil {
-			return err
-		}
-		values, err := s.secretInputsFromVaultLocked(k, path)
-		if err != nil {
-			return err
-		}
-		original := copySecretInputValues(values)
-		for name, value := range submitted {
-			if !blankSecretInput(value) {
-				values[name] = value
-			}
-		}
-		for _, name := range resetNames {
-			delete(values, name)
-		}
-		if len(values) == 0 {
-			if err := s.secretBackend.Delete(k.ID(), secretInputsVaultKey); err != nil {
-				return err
-			}
-		} else {
-			if revision == "" || !reflect.DeepEqual(original, values) {
-				revision, err = newSecretInputsRevision()
-				if err != nil {
-					return err
-				}
-			}
-			encoded, err := json.Marshal(secretInputRecord{Version: 1, Revision: revision, Values: values})
-			if err != nil {
-				return err
-			}
-			if err := s.secretBackend.Put(k.ID(), secretInputsVaultKey, encoded); err != nil {
-				return err
-			}
-		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	values := map[string]any{}
-	var record secretInputRecord
-	err := readJSON(path, &record)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err == nil {
-		if record.Version != 1 {
-			return fmt.Errorf("unsupported private input state version %d", record.Version)
-		}
-		for name, value := range record.Values {
-			values[name] = value
-		}
-	}
-	original := copySecretInputValues(values)
-	for name, value := range submitted {
-		if blankSecretInput(value) {
-			continue
-		}
-		values[name] = value
-	}
-	for _, name := range resetNames {
-		delete(values, name)
-	}
-	if len(values) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	if record.Revision == "" || !reflect.DeepEqual(original, values) {
-		record.Revision, err = newSecretInputsRevision()
-		if err != nil {
-			return err
-		}
-	}
-	return WriteJSON(path, secretInputRecord{Version: 1, Revision: record.Revision, Values: values})
-}
-
-func (s *Store) secretInputsFromVaultLocked(k Key, legacyPath string) (map[string]any, error) {
-	encoded, found, err := s.secretBackend.Get(k.ID(), secretInputsVaultKey)
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		var record secretInputRecord
-		if err := json.Unmarshal(encoded, &record); err != nil {
-			return nil, fmt.Errorf("decode encrypted private input state: %w", err)
-		}
-		if record.Version != 1 {
-			return nil, fmt.Errorf("unsupported private input state version %d", record.Version)
-		}
-		if record.Values == nil {
-			record.Values = map[string]any{}
-		}
-		if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return record.Values, nil
-	}
-	var legacy secretInputRecord
-	err = readJSON(legacyPath, &legacy)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]any{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if legacy.Version != 1 {
-		return nil, fmt.Errorf("unsupported private input state version %d", legacy.Version)
-	}
-	if legacy.Values == nil {
-		legacy.Values = map[string]any{}
-	}
-	encoded, err = json.Marshal(legacy)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.secretBackend.Put(k.ID(), secretInputsVaultKey, encoded); err != nil {
-		return nil, err
-	}
-	if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	return legacy.Values, nil
-}
-
-func blankSecretInput(value any) bool {
-	if value == nil {
-		return true
-	}
-	text, ok := value.(string)
-	return ok && text == ""
+	return result, paths, nil
 }

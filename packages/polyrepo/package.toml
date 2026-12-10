@@ -1,0 +1,60 @@
+schema_version = 2
+id = "polyrepo"
+name = "Polyrepo"
+
+[instances]
+mapping = "shared"
+
+[targets]
+reserved_names = ["local"]
+
+[skill]
+name = "polyrepo"
+
+[[instance.inputs]]
+name = "local_port"
+type = "integer"
+label = "Polyrepo MCP port"
+required = true
+min = 1024
+max = 65535
+
+[[instance.inputs]]
+name = "local_address"
+type = "string"
+label = "Local OpenCode server address"
+required = true
+hint = "HTTP address reachable by the Polyrepo container."
+
+[[instance.inputs]]
+name = "local_password"
+type = "secret"
+label = "Local OpenCode server password"
+
+[[target.inputs]]
+name = "address"
+type = "string"
+label = "Remote OpenCode server address"
+required = true
+
+[[target.inputs]]
+name = "password"
+type = "secret"
+label = "Remote OpenCode server password"
+
+[mcp]
+name = "polyrepo"
+runtime = "docker"
+transport = "streamable-http"
+container_port = 8080
+endpoint_path = "/mcp"
+host_port_input = "local_port"
+build_context = "./container"
+release_image = "ghcr.io/paulharkink/another-agent-capability-toolkit/polyrepo-mcp:v{aact_version}"
+env_inputs = { AACT_POLYREPO_LOCAL_ADDRESS = "local_address" }
+vault_secret_env_inputs = { AACT_POLYREPO_LOCAL_PASSWORD = "local_password" }
+
+[[mcp.skill_readers]]
+capability = "git-repo-map"
+skill = "git-repo-map"
+destination = "/run/aact-dependencies/git-repo-map"

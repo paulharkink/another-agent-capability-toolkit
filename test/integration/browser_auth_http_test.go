@@ -59,11 +59,11 @@ func TestExistingDaemonCredentialAccessesOnlyRegisteredBrowserOverTLS(t *testing
 	}
 	api := vault.NewAPI(store, nil)
 	namespace, firstID, secondID := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
-	first, err := api.IssuePrivateInputToken(namespace, []string{vault.BrowserOnlyPrivateInputScope})
+	first, err := api.IssueEntryToken(namespace, [][]string{{"fixture", "browser"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := api.IssuePrivateInputToken(namespace, []string{vault.BrowserOnlyPrivateInputScope})
+	second, err := api.IssueEntryToken(namespace, [][]string{{"fixture", "browser"}})
 	if err != nil {
 		t.Fatal(err)
 	}

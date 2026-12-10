@@ -65,7 +65,12 @@ func Load(dir string) (Package, error) {
 	if err = toml.Unmarshal(data, &document); err != nil {
 		return Package{}, fmt.Errorf("%s: %w", path, err)
 	}
-	evaluated, err := expressions.EvaluateTreeDeferringRoot(document, expressions.DocumentEnvironment(document), path, "inputs")
+	var evaluated any
+	if version, _ := document["schema_version"].(int64); version == 2 {
+		evaluated, err = expressions.EvaluateTreeDeferringRoots(document, expressions.DocumentEnvironment(document), path, "inputs", "target")
+	} else {
+		evaluated, err = expressions.EvaluateTreeDeferringRoot(document, expressions.DocumentEnvironment(document), path, "inputs")
+	}
 	if err != nil {
 		return Package{}, err
 	}
@@ -170,12 +175,15 @@ func deferRuntimeForSchema(value any, typ reflect.Type) any {
 // ResolveExpressions evaluates retained manifest expressions against selected
 // profile inputs and returns a resolved copy. Package discovery can therefore
 // finish before a profile exists without losing expressions in runtime fields.
-func ResolveExpressions(p Package, inputs map[string]any) (Package, error) {
+func ResolveExpressions(p Package, inputs map[string]any, target ...string) (Package, error) {
 	if len(p.RawManifest) == 0 {
 		return p, nil
 	}
 	environment := expressions.DocumentEnvironment(p.RawManifest)
 	environment["inputs"] = inputs
+	if p.SchemaVersion == 2 && len(target) > 0 {
+		environment["target"] = target[0]
+	}
 	evaluated, err := expressions.EvaluateTree(p.RawManifest, environment, filepath.Join(p.Dir, "package.toml"))
 	if err != nil {
 		return Package{}, err
@@ -199,17 +207,42 @@ func ResolveExpressions(p Package, inputs map[string]any) (Package, error) {
 // ResolveInputDefinitions evaluates input declarations that depend on the
 // selected profile's already-resolved values, without evaluating runtime
 // capability fields prematurely.
-func ResolveInputDefinitions(p Package, inputs map[string]any) ([]Input, error) {
+func ResolveInputDefinitions(p Package, inputs map[string]any, target ...string) ([]Input, error) {
 	if len(p.RawManifest) == 0 {
 		return p.Inputs, nil
 	}
-	rawInputs, ok := p.RawManifest["inputs"]
-	if !ok {
-		return p.Inputs, nil
+	working := []any{}
+	if rawInputs, exists := p.RawManifest["inputs"]; exists {
+		items, ok := rawInputs.([]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: inputs must be an array", filepath.Join(p.Dir, "package.toml"))
+		}
+		working = append(working, items...)
 	}
-	working, ok := rawInputs.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%s: inputs must be an array", filepath.Join(p.Dir, "package.toml"))
+	type inputKind struct {
+		scope  string
+		shared bool
+	}
+	kinds := make([]inputKind, len(working))
+	appendInputs := func(section map[string]any, scope string, shared bool) {
+		if items, ok := section["inputs"].([]any); ok {
+			working = append(working, items...)
+			for range items {
+				kinds = append(kinds, inputKind{scope: scope, shared: shared})
+			}
+		}
+	}
+	if shared, ok := p.RawManifest["shared"].(map[string]any); ok {
+		appendInputs(shared, "", true)
+	}
+	if instance, ok := p.RawManifest["instance"].(map[string]any); ok {
+		appendInputs(instance, "instance", false)
+	}
+	if targetSection, ok := p.RawManifest["target"].(map[string]any); ok {
+		appendInputs(targetSection, "target", false)
+		if shared, ok := targetSection["shared"].(map[string]any); ok {
+			appendInputs(shared, "target", true)
+		}
 	}
 	working = cloneManifestValue(working).([]any)
 	values := make(map[string]any, len(inputs))
@@ -258,6 +291,9 @@ func ResolveInputDefinitions(p Package, inputs map[string]any) ([]Input, error) 
 	}
 	environment := expressions.DocumentEnvironment(p.RawManifest)
 	environment["inputs"] = values
+	if p.SchemaVersion == 2 && len(target) > 0 {
+		environment["target"] = target[0]
+	}
 	resolved, err := expressions.EvaluateTree(working, environment, filepath.Join(p.Dir, "package.toml"))
 	if err != nil {
 		return nil, err
@@ -271,6 +307,9 @@ func ResolveInputDefinitions(p Package, inputs map[string]any) ([]Input, error) 
 	}
 	if err := toml.Unmarshal(encoded, &decoded); err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(p.Dir, "package.toml"), err)
+	}
+	for i := range decoded.Inputs {
+		decoded.Inputs[i].Scope, decoded.Inputs[i].Shared = kinds[i].scope, kinds[i].shared
 	}
 	return decoded.Inputs, nil
 }
@@ -340,6 +379,31 @@ func decodePackage(value any) (Package, error) {
 }
 
 func finalizePackage(p Package) (Package, error) {
+	if p.Shared != nil {
+		for _, input := range p.Shared.Inputs {
+			input.Shared = true
+			p.Inputs = append(p.Inputs, input)
+		}
+	}
+	if p.Instance != nil {
+		for _, input := range p.Instance.Inputs {
+			input.Scope = "instance"
+			p.Inputs = append(p.Inputs, input)
+		}
+	}
+	if p.Target != nil {
+		for _, input := range p.Target.Inputs {
+			input.Scope = "target"
+			p.Inputs = append(p.Inputs, input)
+		}
+		if p.Target.Shared != nil {
+			for _, input := range p.Target.Shared.Inputs {
+				input.Scope = "target"
+				input.Shared = true
+				p.Inputs = append(p.Inputs, input)
+			}
+		}
+	}
 	if err := Validate(p); err != nil {
 		return Package{}, fmt.Errorf("%s: %w", filepath.Join(p.Dir, "package.toml"), err)
 	}
@@ -384,8 +448,37 @@ func defaultCommand(c *Command) {
 	}
 }
 func Validate(p Package) error {
-	if p.SchemaVersion != 1 {
+	if p.SchemaVersion != 1 && p.SchemaVersion != 2 {
 		return fmt.Errorf("unsupported schema_version %d", p.SchemaVersion)
+	}
+	if p.SchemaVersion == 1 {
+		if p.Instances != nil || p.Instance != nil || p.Target != nil || p.Targets != nil || p.Shared != nil {
+			return fmt.Errorf("instance, target, shared and instances declarations require schema_version 2")
+		}
+		for _, input := range p.Inputs {
+			if input.VaultPath != "" {
+				return fmt.Errorf("input %q vault_path requires schema_version 2", input.Name)
+			}
+		}
+		if p.UI != nil {
+			for _, section := range p.UI.Sections {
+				if len(section.Actions) > 0 || len(section.Tables) > 0 {
+					return fmt.Errorf("ui section actions and tables require schema_version 2")
+				}
+			}
+		}
+	}
+	if p.Instances != nil && p.Instances.Mapping != "" && p.Instances.Mapping != "per-target" && p.Instances.Mapping != "shared" {
+		return fmt.Errorf("invalid instances mapping %q: expected per-target or shared", p.Instances.Mapping)
+	}
+	if p.Targets != nil {
+		seen := map[string]bool{}
+		for _, name := range p.Targets.ReservedNames {
+			if !identifier.MatchString(name) || seen[name] {
+				return fmt.Errorf("invalid or duplicate reserved target name %q", name)
+			}
+			seen[name] = true
+		}
 	}
 	if !identifier.MatchString(p.ID) {
 		return fmt.Errorf("invalid package id %q", p.ID)
@@ -438,6 +531,27 @@ func Validate(p Package) error {
 	}
 	mcpNames := map[string]bool{}
 	for _, mcp := range p.MCPDefinitions() {
+		readerDestinations := map[string]bool{}
+		for _, reader := range mcp.SkillReaders {
+			if p.SchemaVersion != 2 {
+				return fmt.Errorf("mcp skill readers require schema_version 2")
+			}
+			if !identifier.MatchString(reader.Capability) || !identifier.MatchString(reader.Skill) {
+				return fmt.Errorf("mcp %s skill reader requires valid capability and skill IDs", mcp.Name)
+			}
+			if !strings.HasPrefix(reader.Destination, "/") || strings.Contains(reader.Destination, `\`) || strings.Contains(reader.Destination, ",") || reader.Destination == "/" {
+				return fmt.Errorf("mcp %s skill reader destination must be an absolute container directory", mcp.Name)
+			}
+			for _, segment := range strings.Split(reader.Destination, "/") {
+				if segment == "." || segment == ".." {
+					return fmt.Errorf("mcp %s skill reader destination must not traverse directories", mcp.Name)
+				}
+			}
+			if readerDestinations[reader.Destination] {
+				return fmt.Errorf("mcp %s has duplicate skill reader destination %q", mcp.Name, reader.Destination)
+			}
+			readerDestinations[reader.Destination] = true
+		}
 		if !identifier.MatchString(mcp.Name) {
 			return fmt.Errorf("invalid mcp name %q", mcp.Name)
 		}
@@ -461,7 +575,22 @@ func Validate(p Package) error {
 	}
 	seen := map[string]bool{}
 	inputsByName := map[string]Input{}
-	for _, in := range p.Inputs {
+	allInputs := append([]Input(nil), p.Inputs...)
+	if p.Shared != nil {
+		for _, input := range p.Shared.Inputs {
+			found := false
+			for _, existing := range p.Inputs {
+				if existing.Shared && existing.Name == input.Name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				allInputs = append(allInputs, input)
+			}
+		}
+	}
+	for _, in := range allInputs {
 		if !identifier.MatchString(in.Name) {
 			return fmt.Errorf("invalid input name %q", in.Name)
 		}
@@ -726,7 +855,7 @@ func Validate(p Package) error {
 			}
 		}
 	}
-	for _, in := range p.Inputs {
+	for _, in := range allInputs {
 		for controller, expected := range in.VisibleWhen {
 			if !seen[controller] {
 				return fmt.Errorf("input %s: unknown controller %q in visible_when", in.Name, controller)
@@ -739,8 +868,89 @@ func Validate(p Package) error {
 		}
 	}
 	if p.UI != nil {
+		actions := map[string]bool{}
+		for i := range p.UI.Actions {
+			action := p.UI.Actions[i]
+			if p.SchemaVersion != 2 {
+				return fmt.Errorf("ui actions require schema_version 2")
+			}
+			if !identifier.MatchString(action.ID) || action.Label == "" || actions[action.ID] {
+				return fmt.Errorf("invalid or duplicate ui action %q", action.ID)
+			}
+			if action.Type == "run_generator" || action.PublishSkill {
+				skills := p.SkillDefinitions()
+				if action.Skill == "" && len(skills) == 1 {
+					action.Skill = skills[0].Name
+					p.UI.Actions[i].Skill = action.Skill
+				}
+				if action.Skill == "" && len(skills) != 1 {
+					return fmt.Errorf("ui action %q must name a skill when the capability does not have exactly one", action.ID)
+				}
+				found := false
+				for _, skill := range skills {
+					if action.Skill == "" || action.Skill == skill.Name {
+						found = true
+						if action.Type == "run_generator" && skill.Generator == nil {
+							return fmt.Errorf("ui action %q requires a generator for skill %q", action.ID, skill.Name)
+						}
+					}
+				}
+				if !found {
+					return fmt.Errorf("ui action %q references unknown skill %q", action.ID, action.Skill)
+				}
+			}
+			switch action.Type {
+			case "run_generator":
+				if action.PublishSkill || action.GeneratorResult != "" {
+					return fmt.Errorf("ui action %q cannot publish a skill", action.ID)
+				}
+			case "save":
+				if action.GeneratorResult != "" && action.GeneratorResult != "current" {
+					return fmt.Errorf("ui action %q has unsupported generator result %q", action.ID, action.GeneratorResult)
+				}
+				if action.PublishSkill != (action.GeneratorResult == "current") {
+					return fmt.Errorf("ui action %q requires publish_skill and generator_result = current together", action.ID)
+				}
+			default:
+				return fmt.Errorf("ui action %q has unsupported type %q", action.ID, action.Type)
+			}
+			actions[action.ID] = true
+		}
+		tables := map[string]bool{}
+		for _, table := range p.UI.Tables {
+			if p.SchemaVersion != 2 {
+				return fmt.Errorf("ui tables require schema_version 2")
+			}
+			if !identifier.MatchString(table.ID) || tables[table.ID] || !strings.HasPrefix(table.RowsFrom, "generated.") || strings.TrimPrefix(table.RowsFrom, "generated.") == "" || len(table.RowKey) == 0 || len(table.Columns) == 0 {
+				return fmt.Errorf("invalid or duplicate ui table %q", table.ID)
+			}
+			keys := map[string]bool{}
+			for _, field := range table.RowKey {
+				if field == "" || keys[field] {
+					return fmt.Errorf("invalid or duplicate row key %q in ui table %q", field, table.ID)
+				}
+				keys[field] = true
+			}
+			columns := map[string]bool{}
+			for _, column := range table.Columns {
+				if !identifier.MatchString(column.Field) || column.Label == "" || columns[column.Field] || (column.Editable && column.Type != "string" && column.Type != "boolean") {
+					return fmt.Errorf("invalid or duplicate column %q in ui table %q", column.Field, table.ID)
+				}
+				if column.Editable && keys[column.Field] {
+					return fmt.Errorf("ui table %q row key %q cannot be editable", table.ID, column.Field)
+				}
+				columns[column.Field] = true
+			}
+			tables[table.ID] = true
+		}
 		sectionIDs := map[string]bool{}
 		assigned := map[string]bool{}
+		sharedNames := map[string]bool{}
+		for _, input := range allInputs {
+			if input.Shared {
+				sharedNames[input.Name] = true
+			}
+		}
 		for _, section := range p.UI.Sections {
 			if section.ID == "" || section.Title == "" {
 				return fmt.Errorf("ui section id and title are required")
@@ -749,6 +959,16 @@ func Validate(p Package) error {
 				return fmt.Errorf("duplicate ui section %q", section.ID)
 			}
 			sectionIDs[section.ID] = true
+			for _, action := range section.Actions {
+				if !actions[action] {
+					return fmt.Errorf("ui section %q references unknown action %q", section.ID, action)
+				}
+			}
+			for _, table := range section.Tables {
+				if !tables[table] {
+					return fmt.Errorf("ui section %q references unknown table %q", section.ID, table)
+				}
+			}
 			for _, field := range section.Fields {
 				if !seen[field] {
 					return fmt.Errorf("ui section %s: unknown input %q", section.ID, field)
@@ -760,7 +980,7 @@ func Validate(p Package) error {
 			}
 		}
 		for name := range seen {
-			if !assigned[name] {
+			if !assigned[name] && !sharedNames[name] {
 				return fmt.Errorf("ui input %q is unassigned", name)
 			}
 		}

@@ -3,6 +3,7 @@ package integration
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -16,6 +17,10 @@ import (
 func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows already uses the AACT state directory name")
+	}
+	moduleCache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
 	}
 	stateHome := t.TempDir()
 	legacyRoot := filepath.Join(stateHome, "agent-skills")
@@ -48,7 +53,7 @@ func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 	if err := legacyStore.AdoptAuth(key, legacyAuth); err != nil {
 		t.Fatal(err)
 	}
-	if err := legacyStore.SaveSecretInputs(key, map[string]any{"fixture_token": "synthetic-migration-secret"}, nil); err != nil {
+	if err := state.WriteJSON(filepath.Join(legacyAuth, "aact-private-inputs.json"), map[string]any{"version": 1, "values": map[string]any{"fixture_token": "synthetic-migration-secret"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,13 +84,21 @@ func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 		t.Fatalf("legacy state root remains after migration: %v", err)
 	}
 
-	secretStore, err := vault.Open(filepath.Join(t.TempDir(), "credentials.kdbx"), []byte("isolated-migration-password"))
+	vaultPath := filepath.Join(t.TempDir(), "credentials.kdbx")
+	secretStore, err := vault.Open(vaultPath, []byte("isolated-migration-password"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	migratedStore.SetSecretBackend(secretStore)
-	if err := migratedStore.MigrateLegacySecretInputs(); err != nil {
-		t.Fatalf("migrate legacy private inputs into isolated Vault: %v", err)
+	command := exec.Command("go", "run", "./main/cmd/aact-vault-migrate", "--state-root", newRoot, "--vault", vaultPath)
+	command.Env = append(os.Environ(), "GOMODCACHE="+strings.TrimSpace(string(moduleCache)))
+	command.Dir, err = filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Stdin = strings.NewReader("isolated-migration-password\n")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("migrate legacy private inputs: %v: %s", err, output)
 	}
 	secrets, err := migratedStore.SecretInputs(key)
 	if err != nil || secrets["fixture_token"] != "synthetic-migration-secret" {

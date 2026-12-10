@@ -79,6 +79,9 @@ func TestDockerVaultBackedGitHubGatewayIntegration(t *testing.T) {
 	}
 	database.SetSecretBackend(vaultStore)
 	parentKey := state.Key{Source: "fixture-pack", Package: "git-provider", Target: "docker-gateway-integration"}
+	if err := database.SaveVaultInputBindings(parentKey, map[string]state.VaultInputBinding{"github_token": {Path: "git-provider/custom/provider_token"}}); err != nil {
+		t.Fatal(err)
+	}
 	const tokenValue = "synthetic-provider-token-not-for-a-real-account"
 	if err := database.SaveSecretInputs(parentKey, map[string]any{"github_token": tokenValue}, nil); err != nil {
 		t.Fatal(err)
@@ -164,7 +167,7 @@ ENTRYPOINT ["/usr/local/bin/git-mcp-wrapper"]
 	runtimeManager := mcp.NewDockerRuntime(database)
 	runtimeManager.VaultTokenIssuer = issuer
 	runtimeManager.VaultHandoffHelperPath = helperBinary
-	spec := mcp.RunSpec{Image: image, Host: "127.0.0.1", HostPort: hostPort, ContainerPort: 8084, Transport: "streamable-http", EndpointPath: "/mcp", Env: map[string]string{"GITHUB_HOST": fmt.Sprintf("https://host.docker.internal:%d", providerPort), "AACT_VAULT_SECRET_INPUT_GITHUB_PERSONAL_ACCESS_TOKEN": "github_token", "AACT_VAULT_AUTH_ENV": "GITHUB_PERSONAL_ACCESS_TOKEN"}, VaultSecretInputs: map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": "github_token"}, VaultNamespaceID: parentKey.ID(), VaultSecretRevision: secretRevision}
+	spec := mcp.RunSpec{Image: image, Host: "127.0.0.1", HostPort: hostPort, ContainerPort: 8084, Transport: "streamable-http", EndpointPath: "/mcp", Env: map[string]string{"GITHUB_HOST": fmt.Sprintf("https://host.docker.internal:%d", providerPort), "AACT_VAULT_SECRET_INPUT_GITHUB_PERSONAL_ACCESS_TOKEN": "github_token", "AACT_VAULT_AUTH_ENV": "GITHUB_PERSONAL_ACCESS_TOKEN"}, VaultSecretInputs: map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": "github_token"}, VaultNamespaceID: parentKey.ID(), VaultSecretRevision: secretRevision, VaultEntryPaths: [][]string{{"git-provider", "custom"}}, VaultInputPaths: map[string]string{"github_token": "git-provider/custom/provider_token"}}
 	instance, err := runtimeManager.Start(context.Background(), key, spec)
 	if err != nil {
 		t.Fatal(err)
@@ -311,8 +314,8 @@ func (i *dockerFixtureVaultIssuer) IssueContainerHandoff(namespace string) (vaul
 	}
 	return handoff, func() error { return i.api.RevokeToken(token) }, nil
 }
-func (i *dockerFixtureVaultIssuer) IssueContainerHandoffForPrivateInputs(namespace string, names []string) (vault.ContainerHandoff, func() error, error) {
-	token, err := i.api.IssuePrivateInputToken(namespace, names)
+func (i *dockerFixtureVaultIssuer) IssueContainerHandoffForEntries(namespace string, entries [][]string, inputs map[string]string) (vault.ContainerHandoff, func() error, error) {
+	token, err := i.api.IssueEntryTokenForInputs(namespace, entries, inputs)
 	if err != nil {
 		return vault.ContainerHandoff{}, nil, err
 	}
@@ -322,6 +325,9 @@ func (i *dockerFixtureVaultIssuer) IssueContainerHandoffForPrivateInputs(namespa
 		return vault.ContainerHandoff{}, nil, err
 	}
 	return handoff, func() error { return i.api.RevokeToken(token) }, nil
+}
+func (i *dockerFixtureVaultIssuer) UpdateContainerEntryAccess(container string, entries [][]string, inputs map[string]string) error {
+	return i.api.UpdateContainerEntryAccess(container, entries, inputs)
 }
 func (i *dockerFixtureVaultIssuer) BindContainerHandoff(containerID, token string) error {
 	return i.api.BindTokenContainer(token, containerID)

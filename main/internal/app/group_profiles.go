@@ -205,6 +205,7 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 		scoped = s
 	}
 	results := make([]viewmodel.GroupProfileLaunchResult, 0, len(selected.Members))
+	sharedResults := map[state.Key]viewmodel.GroupProfileRuntimeResult{}
 	appendResult := func(member viewmodel.GroupProfileMember, result viewmodel.GroupProfileLaunchResult) {
 		results = append(results, result)
 		if observer != nil {
@@ -257,12 +258,19 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 			if err := ctx.Err(); err != nil {
 				return results, err
 			}
+			childKey := mcpDefinitionKey(parent, pkg, definition)
+			if pkg.InstanceMapping() == "shared" {
+				if previous, ok := sharedResults[childKey]; ok {
+					previous.InstanceName = member.Ref.Name
+					result.MCPs = append(result.MCPs, previous)
+					continue
+				}
+			}
 			step := fmt.Sprintf("Starting %s · %s", member.Name, definition.Name)
 			if observer != nil {
 				observer(viewmodel.OperationProgress{Step: step})
 			}
 			run, runErr := scoped.RunInstanceMCP(progressCtx, "start", InstanceRequest{Ref: member.Ref}, definition.Name)
-			childKey := mcpDefinitionKey(parent, pkg, definition)
 			runtimeStatus, runtimeURL, observeErr := observedRuntimeStatus(ctx, scoped.Options.Runtime, childKey)
 			mcpResult := viewmodel.GroupProfileRuntimeResult{CapabilityID: member.Ref.CapabilityID, InstanceName: member.Ref.Name, MCPName: definition.Name}
 			switch {
@@ -277,6 +285,9 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 				headerValues, headerErr := profileRegistrationHeaders(definition, values)
 				if headerErr != nil {
 					mcpResult.Status, mcpResult.Error = "needs-input", "Authentication inputs are required: "+headerErr.Error()
+					if pkg.InstanceMapping() == "shared" {
+						sharedResults[childKey] = mcpResult
+					}
 					result.MCPs = append(result.MCPs, mcpResult)
 					continue
 				}
@@ -300,6 +311,9 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 			}
 			if runErr != nil && run.Step != "" {
 				mcpResult.Error = run.Step + ": " + mcpResult.Error
+			}
+			if pkg.InstanceMapping() == "shared" {
+				sharedResults[childKey] = mcpResult
 			}
 			result.MCPs = append(result.MCPs, mcpResult)
 		}

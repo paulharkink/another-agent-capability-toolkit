@@ -75,7 +75,7 @@ func TestBrowserDaemonCredentialDockerFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	namespace := strings.Repeat("a", 64)
-	token, err := vault.IssueContainerPrivateInputToken(info, control, namespace, []string{vault.BrowserOnlyPrivateInputScope})
+	token, err := vault.IssueContainerEntryToken(info, control, namespace, [][]string{{"fixture", "browser"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestBrowserLoginHandoffAuthenticatesSyntheticMCPRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	namespace := strings.Repeat("a", 64)
-	token, err := vault.IssueContainerPrivateInputToken(info, control, namespace, []string{vault.BrowserOnlyPrivateInputScope})
+	token, err := vault.IssueContainerEntryToken(info, control, namespace, [][]string{{"fixture", "browser"}})
 	if err != nil {
 		t.Fatal(err)
 	}

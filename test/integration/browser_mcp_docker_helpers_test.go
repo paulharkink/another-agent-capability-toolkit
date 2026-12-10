@@ -81,7 +81,7 @@ func exerciseSyntheticMCP(t *testing.T, docker func([]byte, ...string) []byte, i
 	container := string(docker(nil, "run", "-d", "--tmpfs", "/run/aact:rw,noexec,nosuid,nodev,size=16k,mode=1777", "--mount", "type=bind,source="+caPath+",target=/tmp/test-ca.pem,readonly", "--env", "REQUESTS_CA_BUNDLE=/tmp/test-ca.pem", "--env", "NO_PROXY=host.docker.internal", "--env", envName+"="+upstream, image))
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", container).Run() })
 	namespace := strings.Repeat("d", 64)
-	token, err := vault.IssueContainerPrivateInputToken(info, control, namespace, []string{vault.BrowserOnlyPrivateInputScope})
+	token, err := vault.IssueContainerEntryToken(info, control, namespace, [][]string{{"fixture", "browser"}})
 	if err != nil {
 		t.Fatal(err)
 	}

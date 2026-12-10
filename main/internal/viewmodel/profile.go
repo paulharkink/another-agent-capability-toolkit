@@ -54,11 +54,17 @@ type InstanceSnapshot struct {
 type ProfileSnapshot = InstanceSnapshot
 
 type CapabilityInstanceSnapshot struct {
-	Instances []CapabilityInstance
+	Instances        []CapabilityInstance
+	ManagedInstances []ManagedCapabilityInstance
 	// Profiles is populated for source compatibility with old callers.
 	Profiles   []CapabilityInstance
 	Errors     []string
 	ObservedAt time.Time
+}
+type ManagedCapabilityInstance struct {
+	Key     state.Key
+	Name    string
+	Targets []CapabilityInstance
 }
 type CapabilityInstance struct {
 	Ref                               config.InstanceRef

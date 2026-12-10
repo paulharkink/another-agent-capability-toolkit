@@ -1,0 +1,1094 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "skill"
+      ]
+    },
+    {
+      "properties": {
+        "skills": {
+          "minItems": 1
+        }
+      },
+      "required": [
+        "skills"
+      ]
+    },
+    {
+      "required": [
+        "mcp"
+      ]
+    },
+    {
+      "properties": {
+        "mcps": {
+          "minItems": 1
+        }
+      },
+      "required": [
+        "mcps"
+      ]
+    },
+    {
+      "properties": {
+        "plugins": {
+          "minItems": 1
+        }
+      },
+      "required": [
+        "plugins"
+      ]
+    }
+  ],
+  "definitions": {
+    "BrowserController": {
+      "additionalProperties": false,
+      "properties": {
+        "access_config_input": {
+          "type": "string",
+          "description": "Name of an optional, unconditionally visible string input for browser access configuration."
+        },
+        "adapter_path": {
+          "type": "string",
+          "description": "Path to the browser controller adapter."
+        },
+        "default_popup_allowed_urls": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Default URL patterns allowed for popups; requires access_config_input."
+        },
+        "profile_volume_input": {
+          "type": "string",
+          "description": "Name of a required, unconditionally visible string input for the browser profile volume."
+        },
+        "startup_url": {
+          "type": "string",
+          "description": "Initial browser URL."
+        },
+        "when": {
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Input equality conditions controlling the browser controller."
+        }
+      },
+      "type": "object"
+    },
+    "Choice": {
+      "additionalProperties": false,
+      "properties": {
+        "disabled_reason": {
+          "type": "string",
+          "description": "Reason the choice is unavailable when supplied."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable choice label."
+        },
+        "value": {
+          "type": "string",
+          "description": "Stored choice value."
+        }
+      },
+      "type": "object"
+    },
+    "Command": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Command and arguments as an array; AACT passes a JSON request on stdin for generators and declared actions."
+        },
+        "target": {
+          "type": "string",
+          "description": "Command target as supported by the action consuming this declaration."
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Command timeout in seconds. When omitted or zero the default is 300 seconds."
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Command"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Windows-specific command override, using the same command declaration fields."
+        }
+      },
+      "type": "object"
+    },
+    "ConditionalPort": {
+      "additionalProperties": false,
+      "properties": {
+        "container_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Container port number, from 1 to 65535, when container_port_input is not used."
+        },
+        "container_port_input": {
+          "type": "string",
+          "description": "Name of a bounded integer input supplying the container port; alternative to container_port."
+        },
+        "host_port_input": {
+          "type": "string",
+          "description": "Name of the integer input supplying the host port."
+        },
+        "when": {
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Input equality conditions under which this additional port is active."
+        }
+      },
+      "type": "object"
+    },
+    "Input": {
+      "additionalProperties": false,
+      "properties": {
+        "auth_prompt": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Whether to explicitly prompt for this input during authentication when visible."
+        },
+        "auth_required": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Whether authentication requires this input when it is visible."
+        },
+        "config_key": {
+          "type": "string",
+          "description": "Path used to obtain this input from a Pack or target configuration."
+        },
+        "default": {
+          "description": "Default input value; its type must be appropriate for the input."
+        },
+        "exclusive_group": {
+          "type": "string",
+          "description": "Identifier grouping mutually exclusive input choices."
+        },
+        "hint": {
+          "type": "string",
+          "description": "Help text shown with the input."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable input label."
+        },
+        "max": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Maximum numeric value."
+        },
+        "max_items": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Maximum number of values in a collection."
+        },
+        "min": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Minimum numeric value."
+        },
+        "min_items": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Minimum number of values in a collection."
+        },
+        "multiple": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Whether this input accepts multiple values."
+        },
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "Unique input identifier within the capability."
+        },
+        "options": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/Choice"
+                  },
+                  {
+                    "pattern": "\\$\\{",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Available choices for a choice input."
+        },
+        "options_from": {
+          "type": "string",
+          "description": "Dotted target configuration path containing wildcard table keys used to populate a multichoice input."
+        },
+        "regex": {
+          "type": "string",
+          "description": "Regular expression used to validate values; anchor it when a full-value match is required."
+        },
+        "required": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Whether a value must be provided. Boolean false counts as a value."
+        },
+        "type": {
+          "anyOf": [
+            {
+              "enum": [
+                "string",
+                "secret",
+                "integer",
+                "number",
+                "float",
+                "boolean",
+                "choice",
+                "multichoice",
+                "multiple-choice",
+                "file",
+                "directory"
+              ]
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "Input type: string, secret, integer, number, float, boolean, choice, multichoice, multiple-choice, file or directory."
+        },
+        "visible_when": {
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Input names and values that control whether this input is shown."
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "MCP": {
+      "additionalProperties": false,
+      "properties": {
+        "actions": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/Command"
+                  },
+                  {
+                    "pattern": "\\$\\{",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Named MCP lifecycle commands such as prepare or authenticate."
+        },
+        "additional_ports": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ConditionalPort"
+                  },
+                  {
+                    "pattern": "\\$\\{",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Additional container and host port declarations, optionally conditional on inputs."
+        },
+        "advertised_host_input": {
+          "type": "string",
+          "description": "Name of a string input controlling the host advertised to clients."
+        },
+        "args": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Arguments passed to the MCP runtime."
+        },
+        "authenticate_on_apply": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Whether authentication runs during apply. Omission preserves the default behavior of authenticating on apply."
+        },
+        "bind_ip_input": {
+          "type": "string",
+          "description": "Name of a string input controlling the listening address."
+        },
+        "browser_controller": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserController"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Optional browser controller configuration."
+        },
+        "build_context": {
+          "type": "string",
+          "description": "Path to the Docker build context."
+        },
+        "container_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Port exposed by the MCP container."
+        },
+        "credential_files": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Credential files relative to managed authentication state, used for presence reporting."
+        },
+        "enabled_input": {
+          "type": "string",
+          "description": "Name of a Boolean input controlling whether this MCP is selected."
+        },
+        "endpoint_path": {
+          "type": "string",
+          "description": "Path appended to the MCP endpoint."
+        },
+        "env": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Literal environment variables passed to the MCP runtime."
+        },
+        "env_inputs": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Map of environment variable names to input names."
+        },
+        "external_url": {
+          "type": "string",
+          "description": "Existing external HTTP or HTTPS MCP endpoint, when using an external service."
+        },
+        "health_path": {
+          "type": "string",
+          "description": "Absolute path for the MCP health endpoint; no origin, query, fragment or traversal."
+        },
+        "host_port_input": {
+          "type": "string",
+          "description": "Name of the input providing the host listening port."
+        },
+        "image": {
+          "type": "string",
+          "description": "Image name used for the MCP."
+        },
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "MCP component and default registration identifier."
+        },
+        "registration_name_input": {
+          "type": "string",
+          "description": "Name of the input controlling the agent MCP registration name."
+        },
+        "registration_timeout_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "MCP registration timeout in milliseconds; must not be negative."
+        },
+        "release_image": {
+          "type": "string",
+          "description": "Image reference used for a published release."
+        },
+        "runtime": {
+          "type": "string",
+          "description": "Runtime used to host this MCP; capability definitions may specify docker."
+        },
+        "secret_env_inputs": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Map of environment variable names to secret input names."
+        },
+        "token_auth_mode_input": {
+          "type": "string",
+          "description": "Name of a choice input selecting token authentication mode."
+        },
+        "token_container_env": {
+          "type": "string",
+          "description": "Container environment variable used for the token."
+        },
+        "token_env_input": {
+          "type": "string",
+          "description": "Name of the string input naming an environment variable that contains a token."
+        },
+        "token_file_input": {
+          "type": "string",
+          "description": "Name of the file input supplying a token file."
+        },
+        "token_header": {
+          "type": "string",
+          "description": "Header name used for token authentication."
+        },
+        "token_input": {
+          "type": "string",
+          "description": "Name of the secret input supplying an authentication token."
+        },
+        "token_prefix": {
+          "type": "string",
+          "description": "Prefix applied to a token in the configured header."
+        },
+        "token_username_input": {
+          "type": "string",
+          "description": "Name of a string input supplying the token authentication username."
+        },
+        "transport": {
+          "type": "string",
+          "description": "Transport used by the MCP registration."
+        },
+        "vault_auth_env": {
+          "type": "string",
+          "description": "Environment variable used for Vault authentication in the MCP container."
+        },
+        "vault_secret_env_inputs": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Map describing Vault-backed secret environment inputs."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Plugin": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled_input": {
+          "type": "string",
+          "description": "Optional Boolean input controlling whether the plugin is enabled."
+        },
+        "format": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "Native plugin format understood by the relevant agent adapter."
+        },
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "Native plugin component identifier."
+        },
+        "source": {
+          "type": "string",
+          "description": "Path to the native plugin artifact."
+        }
+      },
+      "required": [
+        "name",
+        "format",
+        "source"
+      ],
+      "type": "object"
+    },
+    "Presentation": {
+      "additionalProperties": false,
+      "properties": {
+        "sections": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/Section"
+                  },
+                  {
+                    "pattern": "\\$\\{",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Ordered form sections and their field lists."
+        }
+      },
+      "type": "object"
+    },
+    "Section": {
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Input names displayed in this section."
+        },
+        "id": {
+          "type": "string",
+          "description": "Stable section identifier."
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable section title."
+        }
+      },
+      "type": "object"
+    },
+    "Skill": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Additional skill files or directories to stage."
+        },
+        "generator": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Command"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Optional generator for this skill; its JSON output is available to templates as generated."
+        },
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "type": "string",
+          "description": "Skill name and destination directory name."
+        },
+        "source": {
+          "type": "string",
+          "description": "Path to the skill source, relative to the capability directory unless absolute."
+        },
+        "templates": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/Template"
+                  },
+                  {
+                    "pattern": "\\$\\{",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "pattern": "\\$\\{",
+              "type": "string"
+            }
+          ],
+          "description": "Templates for this skill, relative to its source."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Template": {
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "Output path within the staged skill. A complete staged skill must contain SKILL.md."
+        },
+        "source": {
+          "type": "string",
+          "description": "Template file path within the skill source."
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "Structural validation of version 1 package.toml; AACT additionally validates cross-field and runtime semantics.",
+  "properties": {
+    "generator": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Command"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Optional generator for the single skill. Receives JSON on stdin and returns a JSON object used as generated by templates."
+    },
+    "id": {
+      "anyOf": [
+        {
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "type": "string",
+      "description": "Stable capability identifier; begins with a letter or digit and contains only letters, digits, dot, underscore or hyphen."
+    },
+    "inputs": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/Input"
+              },
+              {
+                "pattern": "\\$\\{",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Input declarations consumed by this capability. Version 1 uses this list; scope-specific sections in version 2 are described separately."
+    },
+    "mcp": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MCP"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Single MCP server component. Do not combine with a nonempty mcps list."
+    },
+    "mcps": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/MCP"
+              },
+              {
+                "pattern": "\\$\\{",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Multiple independently named MCP server components. Do not combine with the single mcp declaration."
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable capability name."
+    },
+    "plugins": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/Plugin"
+              },
+              {
+                "pattern": "\\$\\{",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Native agent plugin components."
+    },
+    "schema_version": {
+      "enum": [
+        1
+      ],
+      "type": "integer",
+      "description": "Capability manifest format version. Select the corresponding published capability schema."
+    },
+    "skill": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Skill"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Single skill component. Do not combine with a nonempty skills list."
+    },
+    "skills": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/Skill"
+              },
+              {
+                "pattern": "\\$\\{",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Multiple independently named skill components. Do not combine with the single skill declaration."
+    },
+    "templates": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/Template"
+              },
+              {
+                "pattern": "\\$\\{",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Templates for the single skill, rendered with inputs, generated and context."
+    },
+    "ui": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Presentation"
+        },
+        {
+          "pattern": "\\$\\{",
+          "type": "string"
+        }
+      ],
+      "description": "Presentation metadata for AACT forms."
+    }
+  },
+  "required": [
+    "schema_version",
+    "id"
+  ],
+  "title": "AACT capability manifest schema version 1",
+  "type": "object"
+}
