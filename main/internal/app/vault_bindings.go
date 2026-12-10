@@ -50,6 +50,9 @@ func (s *Service) refreshRunningVaultAccess(ctx context.Context, p catalog.Packa
 				}
 			}
 			entries, paths, err := s.Store.VaultEntriesForInputs(key, names)
+			if p.ID == "cluster-inspector" {
+				entries, paths, err = s.clusterInspectorVaultAccess(key)
+			}
 			if err != nil {
 				return err
 			}

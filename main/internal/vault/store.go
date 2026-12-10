@@ -170,20 +170,8 @@ func (s *Store) Get(namespace, name string) ([]byte, bool, error) {
 
 // Put creates or replaces a secret in exactly one capability-instance namespace.
 func (s *Store) Put(namespace, name string, value []byte) error {
-	_, err := s.put(namespace, name, value, nil)
-	return err
-}
-
-// CompareAndReplace updates an existing secret only if its value still matches.
-func (s *Store) CompareAndReplace(namespace, name string, previous, value []byte) (bool, error) {
-	return s.put(namespace, name, value, func(encoded string) bool {
-		return encoded == base64.StdEncoding.EncodeToString(previous)
-	})
-}
-
-func (s *Store) put(namespace, name string, value []byte, matches func(string) bool) (bool, error) {
 	if err := validateEntry(namespace, name); err != nil {
-		return false, err
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,35 +179,18 @@ func (s *Store) put(namespace, name string, value []byte, matches func(string) b
 	defer s.pathMu.Unlock()
 	diskUnlock, err := lockVaultFile(s.path)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer diskUnlock()
 	if err := s.refreshLocked(); err != nil {
-		return false, err
+		return err
 	}
 	backup, err := os.ReadFile(s.path)
 	if err != nil {
-		return false, fmt.Errorf("snapshot KeePass vault before update: %w", err)
+		return fmt.Errorf("snapshot KeePass vault before update: %w", err)
 	}
-	changed := false
 	err = s.withPlaintextLocked(func() error {
 		group := s.findNamespaceLocked(namespace)
-		if matches != nil {
-			if group == nil {
-				return nil
-			}
-			found := false
-			for i := range group.Entries {
-				if group.Entries[i].GetTitle() == name {
-					found = matches(group.Entries[i].GetPassword())
-					break
-				}
-			}
-			if !found {
-				return nil
-			}
-		}
-		changed = true
 		if group == nil {
 			root := s.rootGroupLocked()
 			if root == nil {
@@ -260,18 +231,15 @@ func (s *Store) put(namespace, name string, value []byte, matches func(string) b
 		return nil
 	})
 	if err != nil {
-		return false, err
-	}
-	if !changed {
-		return false, nil
+		return err
 	}
 	if err := s.persistLocked(); err != nil {
 		if restoreErr := s.restoreLocked(backup); restoreErr != nil {
-			return false, errors.Join(fmt.Errorf("persist KeePass vault: %w", err), fmt.Errorf("restore prior vault state: %w", restoreErr))
+			return errors.Join(fmt.Errorf("persist KeePass vault: %w", err), fmt.Errorf("restore prior vault state: %w", restoreErr))
 		}
-		return false, fmt.Errorf("persist KeePass vault: %w", err)
+		return fmt.Errorf("persist KeePass vault: %w", err)
 	}
-	return true, nil
+	return nil
 }
 
 // Delete removes a secret. Deleting an absent key is a no-op.

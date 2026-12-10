@@ -18,6 +18,11 @@ target. Migration does not create shared entries or approve shared access. If
 the tool finds conflicting or unidentifiable old records, it reports the
 problem and leaves those records in place.
 
+For Cluster Inspector, the tool also moves the saved `managed-kubeconfig`
+record into the `kubeconfig` field on its target entry. The existing
+credential is carried over. If you are upgrading from a version that kept
+the kubeconfig on disk, Cluster Inspector imports it on the next start.
+
 After upgrading, restart the AACT daemon and the affected containers. Tokens
 issued to containers before this change use the previous private-input access
 format and cannot read the new entry-backed inputs; restarting the containers

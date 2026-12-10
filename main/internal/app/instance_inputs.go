@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"strings"
 )
 
@@ -103,6 +104,11 @@ func (s *Service) instanceAnswers(p catalog.Package, key state.Key, targetAnswer
 }
 
 func (s *Service) instanceSecrets(p catalog.Package, key state.Key, targetSecrets map[string]any) (map[string]any, error) {
+	if p.ID == "cluster-inspector" {
+		// The managed kubeconfig shares the target entry, but the kubeconfig
+		// input shown in the form is a source file path.
+		delete(targetSecrets, vault.ClusterInspectorCredentialField)
+	}
 	if p.InstanceMapping() != "shared" || key.SharedInstance {
 		return targetSecrets, nil
 	}
