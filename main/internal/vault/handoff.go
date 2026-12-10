@@ -11,11 +11,8 @@ import (
 )
 
 const (
-	// NoPrivateInputScope marks a daemon token with no readable vault inputs.
-	NoPrivateInputScope          = "__aact_browser_only__"
-	BrowserOnlyPrivateInputScope = NoPrivateInputScope
-	ContainerHandoffPath         = "/run/aact/vault.json"
-	ContainerHandoffTmpfs        = "/run/aact:rw,noexec,nosuid,nodev,size=16k,mode=1777"
+	ContainerHandoffPath  = "/run/aact/vault.json"
+	ContainerHandoffTmpfs = "/run/aact:rw,noexec,nosuid,nodev,size=16k,mode=1777"
 )
 
 // ContainerHandoff is sent only over the container process stdin. Token is
@@ -33,16 +30,18 @@ type ContainerHandoffIssuer interface {
 	RevokeContainerHandoffs(namespace string) error
 }
 
-// ContainerHandoffLabelBinder optionally attaches the Docker runtime's display
-// label to a bound credential.
+// ContainerHandoffLabelBinder attaches a trusted display label to a bound credential.
 type ContainerHandoffLabelBinder interface {
 	BindContainerHandoffWithLabel(containerID, token, label string) error
 }
 
-// ScopedContainerHandoffIssuer issues tokens restricted to read-only access to
-// the named private input values in one instance namespace.
-type ScopedContainerHandoffIssuer interface {
-	IssueContainerHandoffForPrivateInputs(namespace string, names []string) (ContainerHandoff, func() error, error)
+// EntryContainerHandoffIssuer can also issue daemon-only tokens with no entries.
+type EntryContainerHandoffIssuer interface {
+	IssueContainerHandoffForEntries(namespace string, entries [][]string, inputs map[string]string) (ContainerHandoff, func() error, error)
+}
+
+type ContainerEntryAccessUpdater interface {
+	UpdateContainerEntryAccess(container string, entries [][]string, inputs map[string]string) error
 }
 
 // ContainerHandoffContainerRevoker revokes tokens by exact owner ID when the

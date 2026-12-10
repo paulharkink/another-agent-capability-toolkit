@@ -19,12 +19,13 @@ import (
 )
 
 type Key struct {
-	Source        string `json:"source"`
-	Package       string `json:"package"`
-	Environment   string `json:"environment"`
-	Target        string `json:"target"`
-	MCP           string `json:"mcp,omitempty"`
-	MCPDefinition string `json:"mcp_definition,omitempty"`
+	Source         string `json:"source"`
+	Package        string `json:"package"`
+	Environment    string `json:"environment"`
+	Target         string `json:"target"`
+	MCP            string `json:"mcp,omitempty"`
+	MCPDefinition  string `json:"mcp_definition,omitempty"`
+	SharedInstance bool   `json:"shared_instance,omitempty"`
 }
 
 func (k *Key) UnmarshalJSON(data []byte) error {
@@ -61,6 +62,9 @@ func (k Key) ID() string {
 	}
 	if k.MCPDefinition != "" {
 		parts = append(parts, k.MCPDefinition)
+	}
+	if k.SharedInstance {
+		parts = append(parts, "shared-instance")
 	}
 	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(h[:])
@@ -120,10 +124,19 @@ type ledger struct {
 	Installations []Installation `json:"installations"`
 }
 type answerRecord struct {
-	Version                int                          `json:"version"`
-	Values                 map[string]any               `json:"values"`
-	ActiveInputGroups      map[string]string            `json:"active_input_groups,omitempty"`
-	PendingAuthInputGroups map[string]map[string]string `json:"pending_auth_input_groups,omitempty"`
+	Version                int                                  `json:"version"`
+	Values                 map[string]any                       `json:"values"`
+	ActiveInputGroups      map[string]string                    `json:"active_input_groups,omitempty"`
+	PendingAuthInputGroups map[string]map[string]string         `json:"pending_auth_input_groups,omitempty"`
+	VaultInputBindings     map[string]VaultInputBinding         `json:"vault_input_bindings,omitempty"`
+	TableEdits             map[string]map[string]map[string]any `json:"table_edits,omitempty"`
+}
+
+// VaultInputBinding records an input's resolved entry field and sharing decision.
+type VaultInputBinding struct {
+	Path                string `json:"path"`
+	RequestedSharedPath string `json:"requested_shared_path,omitempty"`
+	SharedApproved      bool   `json:"shared_approved,omitempty"`
 }
 
 func DefaultRoot(goos, home string, getenv func(string) string) string {
@@ -398,7 +411,59 @@ func (s *Store) SaveAnswersWithActiveInputGroups(k Key, v map[string]any, groups
 			active[group] = input
 		}
 	}
-	return WriteJSON(filepath.Join(s.root, "answers", k.ID()+".json"), answerRecord{Version: 1, Values: v, ActiveInputGroups: active, PendingAuthInputGroups: previous.PendingAuthInputGroups})
+	return WriteJSON(filepath.Join(s.root, "answers", k.ID()+".json"), answerRecord{Version: 1, Values: v, ActiveInputGroups: active, PendingAuthInputGroups: previous.PendingAuthInputGroups, VaultInputBindings: previous.VaultInputBindings, TableEdits: previous.TableEdits})
+}
+
+func (s *Store) TableEdits(k Key) (map[string]map[string]map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readAnswerRecord(k)
+	return record.TableEdits, err
+}
+
+func (s *Store) SaveTableEdits(k Key, edits map[string]map[string]map[string]any) error {
+	if s.readonly {
+		return ErrReadOnly
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readAnswerRecord(k)
+	if err != nil {
+		return err
+	}
+	record.TableEdits = edits
+	return WriteJSON(filepath.Join(s.root, "answers", k.ID()+".json"), record)
+}
+
+func (s *Store) VaultInputBindings(k Key) (map[string]VaultInputBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readAnswerRecord(k)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]VaultInputBinding, len(record.VaultInputBindings))
+	for name, binding := range record.VaultInputBindings {
+		result[name] = binding
+	}
+	return result, nil
+}
+
+func (s *Store) SaveVaultInputBindings(k Key, bindings map[string]VaultInputBinding) error {
+	if s.readonly {
+		return ErrReadOnly
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readAnswerRecord(k)
+	if err != nil {
+		return err
+	}
+	record.VaultInputBindings = make(map[string]VaultInputBinding, len(bindings))
+	for name, binding := range bindings {
+		record.VaultInputBindings[name] = binding
+	}
+	return WriteJSON(filepath.Join(s.root, "answers", k.ID()+".json"), record)
 }
 
 // PendingAuthInputGroups returns group selections whose authenticate action
@@ -604,7 +669,7 @@ func (s *Store) Remove(i Installation) error {
 // runtime observation metadata. Duplicate rows for the same key and container
 // ID are collapsed into that authoritative observation.
 func (s *Store) RekeyRuntimeRecord(old, updated Installation) error {
-	if old.Component != "runtime" || old.SourcePath == "" || updated.Component != "runtime" || updated.AgentID != old.AgentID || updated.SourcePath != old.SourcePath || updated.Key.Source == "" || updated.Key.Package == "" || updated.Key.Target == "" {
+	if old.Component != "runtime" || old.SourcePath == "" || updated.Component != "runtime" || updated.AgentID != old.AgentID || updated.SourcePath != old.SourcePath || updated.Key.Source == "" || updated.Key.Package == "" || (updated.Key.Target == "" && !updated.Key.SharedInstance) {
 		return errors.New("rekey requires an exact runtime record and complete observed target")
 	}
 	if s.readonly {

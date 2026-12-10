@@ -318,6 +318,14 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	svc := app.New(src, store, options)
 	if len(f.args) == 0 {
+		if len(f.homes) > 0 {
+			scopes, err := agentScopes(f)
+			if err != nil {
+				fmt.Fprintln(errOut, err)
+				return 2
+			}
+			svc.Options.AgentScopes = scopes
+		}
 		clearStartupNotice()
 		uiCtx, cancelUI := context.WithCancel(ctx)
 		defer cancelUI()
@@ -497,7 +505,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 					return fail(&app.InvalidInput{Err: err})
 				}
 				ref.Name = "default"
-				if !(pkg.HasSkill() && !pkg.HasMCP() && len(pkg.Inputs) == 0) {
+				if !(pkg.HasSkill() && !pkg.HasMCP() && len(pkg.Inputs) == 0 && pkg.InstanceMapping() != "shared") {
 					if err := svc.CreateInstance(ctx, ref); err != nil {
 						return fail(err)
 					}

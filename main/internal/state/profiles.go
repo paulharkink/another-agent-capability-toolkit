@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,6 +182,52 @@ func (s *Store) ForgetInstanceState(key Key) error {
 	}
 	if err := validateInstanceRemovalParent(root, answersPath); err != nil {
 		return fmt.Errorf("instance answers path: %w", err)
+	}
+	// Keep each mounted skill directory itself stable while invalidating its
+	// contents. Running readers then observe removal, and a later recreation
+	// cannot expose the deleted instance's saved files.
+	skillReadersPath, err := instanceRemovalRelativePath(s.root, filepath.Join(s.KeyDir(key), "saved-skills"))
+	if err != nil {
+		return fmt.Errorf("saved skills path: %w", err)
+	}
+	readersRoot, err := root.OpenRoot(skillReadersPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("saved skills path: %w", err)
+	}
+	if err == nil {
+		entries, readErr := fs.ReadDir(readersRoot.FS(), ".")
+		if readErr != nil {
+			readersRoot.Close()
+			return readErr
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				if e := readersRoot.RemoveAll(entry.Name()); e != nil {
+					readersRoot.Close()
+					return e
+				}
+				continue
+			}
+			skillRoot, e := readersRoot.OpenRoot(entry.Name())
+			if e != nil {
+				readersRoot.Close()
+				return e
+			}
+			files, e := fs.ReadDir(skillRoot.FS(), ".")
+			if e == nil {
+				for _, file := range files {
+					if e = skillRoot.RemoveAll(file.Name()); e != nil {
+						break
+					}
+				}
+			}
+			skillRoot.Close()
+			if e != nil {
+				readersRoot.Close()
+				return e
+			}
+		}
+		readersRoot.Close()
 	}
 	if err := root.RemoveAll(authPath); err != nil {
 		return err

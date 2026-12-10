@@ -1,5 +1,28 @@
 # Upgrading AACT
 
+## Migrating Vault-backed inputs
+
+AACT stores configured inputs in native KeePass entries. Stop the AACT daemon
+and containers using its Vault before migrating, so they cannot change the
+Vault or instance configuration during the conversion. The standalone
+`aact-vault-migrate` executable in the release archive converts the former
+private-input records before the new AACT build uses them:
+
+```sh
+path/to/aact-vault-migrate --state-root /path/to/aact-state --vault /path/to/aact-state/credentials.kdbx
+```
+
+It prompts for the Vault master password. Each converted input goes into its
+capability's private entry and its configured reference is recorded with that
+target. Migration does not create shared entries or approve shared access. If
+the tool finds conflicting or unidentifiable old records, it reports the
+problem and leaves those records in place.
+
+After upgrading, restart the AACT daemon and the affected containers. Tokens
+issued to containers before this change use the previous private-input access
+format and cannot read the new entry-backed inputs; restarting the containers
+issues replacement tokens with the configured entry access.
+
 ## Updating running MCP containers
 
 The current upgrade controller records the locally owned MCP instances that

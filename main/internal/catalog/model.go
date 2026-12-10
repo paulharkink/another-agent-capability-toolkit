@@ -5,6 +5,10 @@ type Package struct {
 	SchemaVersion int            `toml:"schema_version" json:"schema_version"`
 	ID            string         `toml:"id" json:"id"`
 	Name          string         `toml:"name" json:"name"`
+	Instances     *Instances     `toml:"instances" json:"instances,omitempty"`
+	Instance      *InputSection  `toml:"instance" json:"instance,omitempty"`
+	Target        *TargetInputs  `toml:"target" json:"target,omitempty"`
+	Targets       *TargetRules   `toml:"targets" json:"targets,omitempty"`
 	Dir           string         `toml:"-" json:"dir"`
 	Skill         *Skill         `toml:"skill" json:"skill"`
 	Skills        []Skill        `toml:"skills" json:"skills,omitempty"`
@@ -15,9 +19,52 @@ type Package struct {
 	MCPs          []MCP          `toml:"mcps" json:"mcps"`
 	UI            *Presentation  `toml:"ui" json:"ui"`
 	Inputs        []Input        `toml:"inputs" json:"inputs"`
+	Shared        *SharedInputs  `toml:"shared" json:"shared,omitempty"`
 	Templates     []Template     `toml:"templates" json:"templates"`
 	Generator     *Command       `toml:"generator" json:"generator"`
 	RawManifest   map[string]any `toml:"-" json:"-"`
+}
+
+type Instances struct {
+	Mapping string `toml:"mapping" json:"mapping"`
+}
+
+type TargetRules struct {
+	ReservedNames []string `toml:"reserved_names" json:"reserved_names,omitempty"`
+}
+
+// TargetNameReserved reports a reservation declared by this Capability.
+func (p Package) TargetNameReserved(name string) bool {
+	if p.Targets == nil {
+		return false
+	}
+	for _, reserved := range p.Targets.ReservedNames {
+		if name == reserved {
+			return true
+		}
+	}
+	return false
+}
+
+type SharedInputs struct {
+	Inputs []Input `toml:"inputs" json:"inputs"`
+}
+
+type InputSection struct {
+	Inputs []Input `toml:"inputs" json:"inputs"`
+}
+
+type TargetInputs struct {
+	Inputs []Input       `toml:"inputs" json:"inputs"`
+	Shared *SharedInputs `toml:"shared" json:"shared,omitempty"`
+}
+
+// InstanceMapping is one-to-one for capabilities without an explicit mapping.
+func (p Package) InstanceMapping() string {
+	if p.Instances == nil || p.Instances.Mapping == "" {
+		return "per-target"
+	}
+	return p.Instances.Mapping
 }
 
 func (p Package) MCPDefinitions() []MCP {
@@ -38,12 +85,36 @@ func (p Package) MCPProfiles() []MCP {
 }
 
 type Presentation struct {
-	Sections []Section `toml:"sections" json:"sections"`
+	Sections []Section  `toml:"sections" json:"sections"`
+	Actions  []UIAction `toml:"actions" json:"actions,omitempty"`
+	Tables   []UITable  `toml:"tables" json:"tables,omitempty"`
 }
 type Section struct {
-	ID     string   `toml:"id" json:"id"`
-	Title  string   `toml:"title" json:"title"`
-	Fields []string `toml:"fields" json:"fields"`
+	ID      string   `toml:"id" json:"id"`
+	Title   string   `toml:"title" json:"title"`
+	Fields  []string `toml:"fields" json:"fields"`
+	Tables  []string `toml:"tables" json:"tables,omitempty"`
+	Actions []string `toml:"actions" json:"actions,omitempty"`
+}
+type UIAction struct {
+	ID              string `toml:"id" json:"id"`
+	Label           string `toml:"label" json:"label"`
+	Type            string `toml:"type" json:"type"`
+	Skill           string `toml:"skill" json:"skill,omitempty"`
+	PublishSkill    bool   `toml:"publish_skill" json:"publish_skill,omitempty"`
+	GeneratorResult string `toml:"generator_result" json:"generator_result,omitempty"`
+}
+type UITable struct {
+	ID       string          `toml:"id" json:"id"`
+	RowsFrom string          `toml:"rows_from" json:"rows_from"`
+	RowKey   []string        `toml:"row_key" json:"row_key"`
+	Columns  []UITableColumn `toml:"columns" json:"columns"`
+}
+type UITableColumn struct {
+	Field    string `toml:"field" json:"field"`
+	Label    string `toml:"label" json:"label"`
+	Editable bool   `toml:"editable" json:"editable"`
+	Type     string `toml:"type" json:"type,omitempty"`
 }
 type Skill struct {
 	Name      string     `toml:"name" json:"name"`
@@ -60,6 +131,9 @@ type Plugin struct {
 }
 type Input struct {
 	Name           string         `toml:"name" json:"name"`
+	Scope          string         `toml:"-" json:"scope,omitempty"`
+	VaultPath      string         `toml:"vault_path" json:"vault_path,omitempty"`
+	Shared         bool           `toml:"-" json:"shared,omitempty"`
 	Regex          string         `toml:"regex" json:"regex,omitempty"`
 	ConfigKey      string         `toml:"config_key" json:"config_key"`
 	ExclusiveGroup string         `toml:"exclusive_group" json:"exclusive_group"`
@@ -101,6 +175,7 @@ type ConditionalPort struct {
 	When               map[string]any `toml:"when" json:"when"`
 }
 type MCP struct {
+	SkillReaders          []SkillReader      `toml:"skill_readers" json:"skill_readers,omitempty"`
 	BrowserController     *BrowserController `toml:"browser_controller" json:"browser_controller,omitempty"`
 	CredentialFiles       []string           `toml:"credential_files" json:"credential_files,omitempty"`
 	Name                  string             `toml:"name" json:"name"`
@@ -136,6 +211,12 @@ type MCP struct {
 	RegistrationTimeoutMS int                `toml:"registration_timeout_ms" json:"registration_timeout_ms"`
 	Actions               map[string]Command `toml:"actions" json:"actions"`
 	AdditionalPorts       []ConditionalPort  `toml:"additional_ports" json:"additional_ports,omitempty"`
+}
+
+type SkillReader struct {
+	Capability  string `toml:"capability" json:"capability"`
+	Skill       string `toml:"skill" json:"skill"`
+	Destination string `toml:"destination" json:"destination"`
 }
 
 type BrowserController struct {
