@@ -1166,6 +1166,9 @@ func fit(s string, width int) string {
 	return s + strings.Repeat(" ", max(0, width-lipgloss.Width(s)))
 }
 func (m *Model) selectedDetail() string {
+	if m.initialLoading {
+		return "Loading capabilities…"
+	}
 	c, ok := m.selectedCapability()
 	if !ok {
 		return "No capabilities in this catalog"
@@ -1355,6 +1358,9 @@ func (m *Model) homeView() tea.View {
 			contextDisplay = append(contextDisplay, displayRow{text: detail, contextIndex: -1, kind: "empty"})
 		}
 	}
+	if m.initialLoading {
+		contextDisplay = []displayRow{{text: "Loading capabilities…", contextIndex: -1, kind: "empty"}}
+	}
 	selectedDisplay := 0
 	for i, row := range contextDisplay {
 		if row.contextIndex == m.home.Context.Index {
@@ -1377,7 +1383,7 @@ func (m *Model) homeView() tea.View {
 	}
 	scope := " Capability Pack: " + m.settings["source"] + " · Instance root: " + shortPath(m.environmentRoot()) + " · Managing: " + runtime.GOOS + "/" + runtime.GOARCH
 	menubar := " F9 Main menu: Agents | Settings | Help"
-	lines := []string{"╔" + fit(" AACT · Another Agent Capability Toolkit", width-2) + "╗", "║" + fit(menubar, width-2) + "║", "║" + fit(scope, width-2) + "║"}
+	lines := []string{"╔" + fit(applicationTitle(), width-2) + "╗", "║" + fit(menubar, width-2) + "║", "║" + fit(scope, width-2) + "║"}
 	ltitle := "Capabilities"
 	rtitle := "Selected capability · " + c.Name
 	if m.home.Focus == CapabilitiesPane {
@@ -1402,6 +1408,9 @@ func (m *Model) homeView() tea.View {
 	lines = append(lines, "╠"+leftTitle+"╦"+rightTitle+"╣")
 	for row := 0; row < visible; row++ {
 		l, r := "", ""
+		if row == 0 && m.initialLoading {
+			l = "  Loading capabilities…"
+		}
 		i := m.home.Capabilities.Offset + row
 		if i < len(cs) {
 			installationStatus, _ := m.installationDetails(cs[i])

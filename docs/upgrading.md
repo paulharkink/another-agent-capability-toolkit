@@ -1,5 +1,32 @@
 # Upgrading AACT
 
+## Updating running MCP containers
+
+The current upgrade controller records the locally owned MCP instances that
+are running, installs the release, restarts the daemon, and replaces those
+instances using the new release and their saved inputs. It leaves stopped,
+external and other installations' containers alone. Each result is reported;
+if an instance cannot be replaced, AACT reports a failure even though the new
+AACT release may already be installed. If the replacement cannot start, AACT
+retains and attempts to restore the previous container. If the replacement is
+running but a later authentication check or agent-registration refresh fails,
+AACT reports that it needs attention. Restore an unavailable Capability Pack
+or resolve the reported error, then start the affected instance.
+Images are not automatically deleted, because stopped containers or other
+applications may still depend on them.
+
+An older installed `aact version upgrade` cannot run the container-update
+behavior that is introduced in a later release. For the first update from such
+an older controller, use the new release's installer from the install section
+of the README; it can delegate lifecycle work to the staged new release. Once
+the new version is installed, its `aact version upgrade` includes the container
+update. If the Pack location was never saved and cannot be found, AACT reports
+the affected instance without stopping it; start that instance from its Pack
+directory to make its location available for future updates.
+If the installation predates the shared vault, open AACT to create the vault
+before starting the affected instances. Installing a historical version that
+does not support automatic MCP updates also requires starting them manually.
+
 ## Before upgrading from the legacy generic MCP adapter
 
 Older AACT builds could create generic manual MCP registration records. The

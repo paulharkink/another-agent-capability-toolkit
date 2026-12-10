@@ -76,6 +76,16 @@ func StartDetachedWithAPIListenAddress(executable, stateRoot string, password []
 // LockDaemonManager serializes daemon starts with an update lifecycle. The
 // caller must release the returned function after any locked start completes.
 func LockDaemonManager(stateRoot string) (func(), error) {
+	return lockStateManager(stateRoot, "daemon-manager")
+}
+
+// LockUpgradeManager serializes the whole installation and runtime replacement
+// without holding the daemon manager lock while MCPs are being restarted.
+func LockUpgradeManager(stateRoot string) (func(), error) {
+	return lockStateManager(stateRoot, "upgrade-manager")
+}
+
+func lockStateManager(stateRoot, name string) (func(), error) {
 	root, err := filepath.Abs(stateRoot)
 	if err != nil {
 		return nil, err
@@ -86,7 +96,7 @@ func LockDaemonManager(stateRoot string) (func(), error) {
 	if err := os.Chmod(root, 0700); err != nil {
 		return nil, err
 	}
-	return lockVaultFile(filepath.Join(root, "daemon-manager"))
+	return lockVaultFile(filepath.Join(root, name))
 }
 
 // StartDetachedWithAPIListenAddressLocked starts the current daemon while the

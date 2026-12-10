@@ -115,7 +115,7 @@ func (m *Model) groupProfilesView() tea.View {
 	for i := range lines {
 		lines[i] = "║" + fit("", w-2) + "║"
 	}
-	lines[0] = "╔" + fit(" AACT · Profiles", w-2) + "╗"
+	lines[0] = "╔" + fit(" "+applicationName()+" · Profiles", w-2) + "╗"
 	lines[1] = "║" + fit(" F9 Main menu: Profiles · Pack-supplied and local named groups", w-2) + "║"
 	lines[2] = "╠" + strings.Repeat("═", w-2) + "╣"
 	left, right := managementPaneWidths(w)

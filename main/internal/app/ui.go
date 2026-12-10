@@ -67,7 +67,11 @@ func (s *Service) rememberSource() error {
 	return state.WriteJSON(filepath.Join(s.Store.Root(), "manager", "sources.json"), refs)
 }
 func (s *Service) forSource(id string) (*Service, error) {
-	if id == "" || id == s.Source.ID {
+	return s.forSourceWithBundle(id, false)
+}
+
+func (s *Service) forSourceWithBundle(id string, currentBundle bool) (*Service, error) {
+	if id == "" || (id == s.Source.ID && !currentBundle) {
 		return s, nil
 	}
 	refs, e := s.sourceRefs()
@@ -78,9 +82,13 @@ func (s *Service) forSource(id string) (*Service, error) {
 		if ref.ID != id {
 			continue
 		}
+		bundle := ref.BundledRoot
+		if currentBundle {
+			bundle = s.Options.BundledRoot
+		}
 		var src config.Source
 		if ref.ManifestPath != "" {
-			src, e = config.Discover(ref.Root, ref.ManifestPath, ref.BundledRoot, s.Store.Root())
+			src, e = config.Discover(ref.Root, ref.ManifestPath, bundle, s.Store.Root())
 			if e != nil {
 				return nil, fmt.Errorf("Capability Pack %s unavailable: %w", id, e)
 			}
@@ -88,9 +96,19 @@ func (s *Service) forSource(id string) (*Service, error) {
 				return nil, errors.New("Capability Pack identity changed; locate its directory again")
 			}
 			src.EnvironmentRoot = ref.EnvironmentRoot
+			if currentBundle && ref.EnvironmentRoot != "" {
+				src.InstanceRoot = ref.EnvironmentRoot
+				src.ProfileRoot = ref.EnvironmentRoot
+			}
 		} else {
 			src = config.Source{ID: id, Root: ref.Root, EnvironmentRoot: ref.EnvironmentRoot, PackageDefaults: map[string]map[string]any{}}
 			for _, dir := range ref.PackageDirs {
+				if currentBundle && ref.BundledRoot != "" && bundle != "" {
+					relative, relErr := filepath.Rel(ref.BundledRoot, dir)
+					if relErr == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative) {
+						dir = filepath.Join(bundle, relative)
+					}
+				}
 				p, e := catalog.Load(dir)
 				if e != nil {
 					return nil, fmt.Errorf("Capability Pack %s package unavailable: %w", id, e)
@@ -99,8 +117,11 @@ func (s *Service) forSource(id string) (*Service, error) {
 			}
 		}
 		o := s.Options
-		o.BundledRoot = ref.BundledRoot
+		o.BundledRoot = bundle
 		return New(src, s.Store, o), nil
+	}
+	if id == s.Source.ID {
+		return s, nil
 	}
 	return nil, fmt.Errorf("Capability Pack %s is not registered; launch AACT with its directory", id)
 }

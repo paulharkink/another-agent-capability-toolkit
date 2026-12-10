@@ -523,6 +523,11 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 	if p.MCP == nil {
 		return mcp.Instance{}, invalid(errors.New("package has no MCP"))
 	}
+	// Retain the Pack location for later management from another Pack or
+	// during an AACT upgrade, regardless of which setup path started the MCP.
+	if err := s.rememberSource(); err != nil {
+		return mcp.Instance{}, operationFailure{step: "remember Capability Pack", err: err}
+	}
 	if p.MCP.VaultAuthEnv != "" {
 		secretName := p.MCP.VaultSecretEnvInputs[p.MCP.VaultAuthEnv]
 		if secretName != "" {
@@ -773,6 +778,9 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		if spec.NoNewPrivileges {
 			spec.Mounts = spec.Mounts[:len(spec.Mounts)-1]
 		}
+	}
+	if id, ok := ctx.Value(upgradeReplacementKey{}).(string); ok {
+		spec.ReplaceRunningID = id
 	}
 	instance, err := s.Options.Runtime.Start(ctx, k, spec)
 	if errors.Is(err, mcp.ErrRunningWithDifferentSettings) {

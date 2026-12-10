@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/app"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
@@ -589,4 +590,155 @@ func copyCapabilityPackTree(t *testing.T, sourceRoot string) string {
 		t.Fatalf("copy capability pack to isolated test tree: %v", err)
 	}
 	return destinationRoot
+}
+
+func TestSetupStartedMCPRemainsManageableFromAnotherPack(t *testing.T) {
+	ctx := context.Background()
+	source, err := filepath.Abs("../../examples/capability-pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := copyCapabilityPackTree(t, source)
+	path := filepath.Join(root, "vendor", "neutral-tools", "guidance", "package.toml")
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(string(contents), "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
+	manifest = strings.Replace(manifest, "container_port = 8080", "container_port = 8080\nhost_port_input = \"local_port\"", 1)
+	manifest = strings.Replace(manifest, "fields = [\"project\", \"enabled\"]", "fields = [\"project\", \"enabled\", \"local_port\"]", 1)
+	if err = os.WriteFile(path, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := config.DiscoverPack(root, filepath.Join(root, "aact.toml"), "", store.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	probe := agents.DiscoveryProbe{Home: home, GOOS: "linux", Getenv: func(string) string { return "" }, LookPath: func(name string) (string, error) {
+		if name == "opencode" {
+			return "fixture", nil
+		}
+		return "", fmt.Errorf("not installed")
+	}}
+	rt := &rotatingRuntime{store: store}
+	opts := app.Options{Runtime: rt, DiscoveryProbe: &probe, AgentScopes: map[string]agents.Scope{"opencode": {ID: "opencode", Home: home, ExplicitHome: true}}}
+	svc := app.New(pack.LegacySource(), store, opts)
+	ref := config.InstanceRef{PackID: pack.ID, CapabilityID: "company-guidance", Name: "ota"}
+	if _, err = svc.ApplyInstance(ctx, app.InstanceRequest{Ref: ref, DestinationIDs: []string{"opencode"}, ItemIDs: []string{"set:reference"}, Inputs: map[string]any{"project": "example-project", "enabled": false, "local_port": 18871}}); err != nil {
+		t.Fatal(err)
+	}
+	other := app.New(config.Source{ID: "another-pack"}, store, opts)
+	if _, err = other.UIRun(ctx, "start", pack.ID, ref.CapabilityID, ref.Name, "", "", ""); err != nil {
+		t.Fatalf("setup-started instance is not manageable from another Pack: %v", err)
+	}
+}
+
+type imageObservingRuntime struct {
+	*integratedRuntime
+	image string
+}
+
+func (r *imageObservingRuntime) Start(ctx context.Context, key state.Key, spec mcp.RunSpec) (mcp.Instance, error) {
+	r.image = spec.Image
+	return r.integratedRuntime.Start(ctx, key, spec)
+}
+
+func TestUpgradeUsesNewBundledPackageForRememberedPack(t *testing.T) {
+	ctx := context.Background()
+	oldBundle := t.TempDir()
+	newBundle := t.TempDir()
+	instances := t.TempDir()
+	manifest := func(image string) string {
+		return "schema_version = 1\nid = \"fixture\"\nname = \"Fixture\"\n[[inputs]]\nname = \"local_port\"\ntype = \"integer\"\ndefault = 18871\n[mcp]\nname = \"fixture\"\nruntime = \"docker\"\nimage = \"" + image + "\"\ntransport = \"streamable-http\"\ncontainer_port = 8080\nhost_port_input = \"local_port\"\nendpoint_path = \"/mcp\"\n"
+	}
+	for _, item := range []struct{ root, image string }{{oldBundle, "example/fixture:old"}, {newBundle, "example/fixture:new"}} {
+		d := filepath.Join(item.root, "fixture")
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "package.toml"), []byte(manifest(item.image)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pkg, err := catalog.Load(filepath.Join(oldBundle, "fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := state.Key{Source: "bundled-fixture", Package: "fixture", Target: "one"}
+	if err = store.RecordInstance(state.InstanceRecord{Key: key, Name: "one", Local: true}); err != nil {
+		t.Fatal(err)
+	}
+	source := config.Source{ID: key.Source, Root: oldBundle, InstanceRoot: instances, EnvironmentRoot: instances, ProfileRoot: instances, Catalog: []catalog.Package{pkg}}
+	rt := &imageObservingRuntime{integratedRuntime: &integratedRuntime{store: store}}
+	old := app.New(source, store, app.Options{Runtime: rt, BundledRoot: oldBundle})
+	if _, err = old.RunInstanceMCP(ctx, "start", app.InstanceRequest{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: key.Target}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	captured, err := rt.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := app.New(config.Source{ID: "other-pack"}, store, app.Options{Runtime: rt, BundledRoot: newBundle})
+	if err = current.RestartRunningAfterUpgrade(ctx, captured, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rt.image != "example/fixture:new" {
+		t.Fatalf("upgrade started remembered bundled MCP using %q; want new release image", rt.image)
+	}
+}
+
+func TestUpgradeReportsRunningReplacementWhenAgentRefreshFails(t *testing.T) {
+	ctx := context.Background()
+	root, err := filepath.Abs("../../examples/capability-pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = copyCapabilityPackTree(t, root)
+	packagePath := filepath.Join(root, "vendor", "neutral-tools", "guidance", "package.toml")
+	contents, err := os.ReadFile(packagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(string(contents), "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
+	manifest = strings.Replace(manifest, "container_port = 8080", "container_port = 8080\nhost_port_input = \"local_port\"", 1)
+	manifest = strings.Replace(manifest, "fields = [\"project\", \"enabled\"]", "fields = [\"project\", \"enabled\", \"local_port\"]", 1)
+	if err = os.WriteFile(packagePath, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := config.DiscoverPack(root, filepath.Join(root, "aact.toml"), "", store.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &rotatingRuntime{store: store}
+	svc := app.New(pack.LegacySource(), store, app.Options{Runtime: rt})
+	ref := config.InstanceRef{PackID: pack.ID, CapabilityID: "company-guidance", Name: "ota"}
+	if _, err = svc.RunInstanceMCP(ctx, "start", app.InstanceRequest{Ref: ref, Inputs: map[string]any{"local_port": 18871}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	captured, err := rt.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := captured[0].Key
+	if err = store.Record(state.Installation{Key: key, AgentID: "missing-test-agent", Component: "mcp", Destination: filepath.Join(t.TempDir(), "config"), URL: captured[0].URL}); err != nil {
+		t.Fatal(err)
+	}
+	var reported error
+	err = svc.RestartRunningAfterUpgrade(ctx, captured, func(_ mcp.Instance, e error) { reported = e })
+	if err == nil || reported == nil || !strings.Contains(reported.Error(), "replacement is running") {
+		t.Fatalf("running replacement was not distinguished from failed replacement: reported=%v error=%v", reported, err)
+	}
 }

@@ -139,6 +139,17 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 		return 0
 	}
+	if len(args) == 2 && args[0] == "__upgrade-running-mcps" && args[1] == "--probe" {
+		fmt.Fprintln(out, "aact-upgrade-running-mcps-v1")
+		return 0
+	}
+	if len(args) == 1 && args[0] == "__upgrade-running-mcps" {
+		if err := runUpgradeRunningMCPs(ctx, in, errOut); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		return 0
+	}
 	if len(args) > 0 && args[0] == "__installer-lifecycle" {
 		if len(args) == 2 && args[1] == "--probe" {
 			fmt.Fprintln(out, "aact-installer-lifecycle-v1")
@@ -182,6 +193,20 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "usage: aact migrate --dry-run | --apply")
 		return 2
 	}
+	startupNotice := false
+	if len(f.args) == 0 {
+		if terminal, ok := out.(*os.File); ok && term.IsTerminal(int(terminal.Fd())) {
+			fmt.Fprint(out, "\rLoading AACT…")
+			startupNotice = true
+		}
+	}
+	clearStartupNotice := func() {
+		if startupNotice {
+			fmt.Fprint(out, "\r\x1b[K")
+			startupNotice = false
+		}
+	}
+	defer clearStartupNotice()
 	cwd, e := os.Getwd()
 	if e != nil {
 		fmt.Fprintln(errOut, e)
@@ -260,6 +285,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 					fmt.Fprintln(errOut, fmt.Errorf("inspect shared vault: %w", statErr))
 					return 1
 				}
+				clearStartupNotice()
 				err := tui.RunVaultUnlock(ctx, in, out, creating, func(password []byte, saveCredential bool) error {
 					return initializeSharedVaultWithPassword(store, store.Root(), password, saveCredential)
 				})
@@ -292,6 +318,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	svc := app.New(src, store, options)
 	if len(f.args) == 0 {
+		clearStartupNotice()
 		uiCtx, cancelUI := context.WithCancel(ctx)
 		defer cancelUI()
 		opts := []tea.ProgramOption{tea.WithContext(uiCtx), tea.WithOutput(out)}

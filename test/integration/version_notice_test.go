@@ -163,3 +163,26 @@ func TestTUIStartupCheckIsOfflineTolerantAndKeepsHomeFooterVisible(t *testing.T)
 		t.Fatalf("home screen exceeded terminal height after release check: %d lines", len(strings.Split(view, "\n")))
 	}
 }
+
+func TestTUIShowsVersionAndStartupLoadingUntilCapabilitiesAreReady(t *testing.T) {
+	previous := versioninfo.Version
+	versioninfo.Version = "1.2.3"
+	defer func() { versioninfo.Version = previous }()
+	model := tui.NewContext(context.Background(), releaseNoticeBackend{})
+	cmd := model.Init()
+	before := model.View().Content
+	if !strings.Contains(before, "1.2.3") {
+		t.Fatalf("AACT version missing from initial view: %q", before)
+	}
+	if !strings.Contains(strings.ToLower(before), "loading") {
+		t.Fatalf("initial view does not show capabilities loading: %q", before)
+	}
+	updated, _ := model.Update(cmd())
+	after := updated.(*tui.Model).View().Content
+	if strings.Contains(strings.ToLower(after), "loading") {
+		t.Fatalf("loading indicator remains after capabilities loaded: %q", after)
+	}
+	if !strings.Contains(after, "No capabilities in this catalog") {
+		t.Fatalf("empty catalog state not shown after loading: %q", after)
+	}
+}

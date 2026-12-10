@@ -82,6 +82,7 @@ type Model struct {
 	view                          string
 	selected, width, height       int
 	catalog                       []catalog.Package
+	initialLoading                bool
 	inventory                     []state.Installation
 	mcps                          []mcp.Instance
 	instanceSnapshot              *viewmodel.InstanceSnapshot
@@ -193,8 +194,12 @@ type groupProfileAuthSavedMsg struct {
 type releaseUpdateMsg struct{ version string }
 
 func New(backend Backend) tea.Model { return NewContext(context.Background(), backend) }
+func applicationName() string       { return "AACT " + versioninfo.Version }
+func applicationTitle() string {
+	return " AACT · Another Agent Capability Toolkit · " + versioninfo.Version
+}
 func NewContext(ctx context.Context, backend Backend) *Model {
-	return &Model{backend: backend, ctx: ctx, view: "Catalog", width: 80, height: 24, settings: map[string]string{}, sourceLabels: map[string]string{}}
+	return &Model{backend: backend, ctx: ctx, view: "Catalog", width: 80, height: 24, initialLoading: true, settings: map[string]string{}, sourceLabels: map[string]string{}}
 }
 func (m *Model) Init() tea.Cmd { return m.load() }
 func (m *Model) checkReleaseUpdate() tea.Cmd {
@@ -1299,6 +1304,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) applyLoaded(msg loadedMsg) {
+	m.initialLoading = false
 	if m.action == "load" {
 		m.busy = false
 	}
@@ -1849,7 +1855,7 @@ func (m *Model) View() (v tea.View) {
 	if isManagementView(m.view) {
 		return m.managementView()
 	}
-	title := lipgloss.NewStyle().Bold(true).Render("AACT · " + m.view)
+	title := lipgloss.NewStyle().Bold(true).Render(applicationName() + " · " + m.view)
 	nav := "Esc Back · m Main menu"
 	rows := m.rows()
 	if len(rows) == 0 {

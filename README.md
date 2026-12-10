@@ -74,6 +74,13 @@ stopped. When an older installed controller cannot supervise an update, the
 installer reports that a daemon-capable target remains stopped and needs a
 manual restart.
 
+An upgrade also replaces locally owned, running AACT MCP containers using the
+new release and their saved instance settings. Stopped and externally owned
+instances are left alone. If a replacement fails, AACT reports the affected
+instance; the AACT release may already be installed. Old Docker images are not
+automatically deleted. See [Upgrade instructions](docs/upgrading.md) for the
+first upgrade from an older AACT controller and recovery guidance.
+
 The terminal home has a Capabilities pane and a related MCP profiles pane.
 Use Tab or the arrow keys to change panes, Up/Down to select, Enter for item
 Actions, and `m` for the Main menu. Mouse clicks and scrolling work in
