@@ -13,8 +13,10 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/process"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/versioninfo"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -673,7 +675,7 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		runner := mcp.ActionRunner{Executor: s.Options.Runner, ContainerExecutor: s.containerActionExecutor(k), OnStderr: s.Options.OnStderr}
 		selectedImage := spec.Image
 		selectedBuildContext := spec.BuildContext
-		result, e := runner.Run(ctx, p, mcp.ActionRequest{Action: "prepare", Instance: profile, Inputs: values, StateDir: stateDir, Interactive: interactive, ImageSource: imageSource, ReleaseImage: releaseImage})
+		result, e := s.runMCPAction(ctx, &runner, p, mcp.ActionRequest{Action: "prepare", Instance: profile, Inputs: values, StateDir: stateDir, Interactive: interactive, ImageSource: imageSource, ReleaseImage: releaseImage})
 		if e != nil {
 			return mcp.Instance{}, operationFailure{step: "prepare", err: e}
 		}
@@ -758,6 +760,20 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		i++
 	}
 	spec.Mounts = append(spec.Mounts, stateMount)
+	if p.ID == "cluster-inspector" {
+		key, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
+		}
+		spec.VaultNamespaceID, spec.VaultHandoffEnabled = key.ID(), true
+		if spec.VaultSecretInputs == nil {
+			spec.VaultSecretInputs = make(map[string]string)
+		}
+		spec.VaultSecretInputs["CLUSTER_INSPECTOR_KUBECONFIG"] = vault.ClusterInspectorCredentialName
+		if spec.NoNewPrivileges {
+			spec.Mounts = spec.Mounts[:len(spec.Mounts)-1]
+		}
+	}
 	instance, err := s.Options.Runtime.Start(ctx, k, spec)
 	if errors.Is(err, mcp.ErrRunningWithDifferentSettings) {
 		if stopErr := s.Options.Runtime.Stop(ctx, k); stopErr != nil {
@@ -767,6 +783,11 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 	}
 	if err != nil {
 		return instance, operationFailure{step: "start", err: err}
+	}
+	if p.ID == "cluster-inspector" && spec.NoNewPrivileges {
+		if err := os.Remove(filepath.Join(stateDir, "kubeconfig")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return instance, operationFailure{step: "remove migrated plaintext kubeconfig", err: err}
+		}
 	}
 	return instance, nil
 }

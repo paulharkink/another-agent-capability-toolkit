@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	// BrowserOnlyPrivateInputScope marks a scoped credential with no readable inputs.
-	BrowserOnlyPrivateInputScope = "__aact_browser_only__"
+	// NoPrivateInputScope marks a daemon token with no readable vault inputs.
+	NoPrivateInputScope          = "__aact_browser_only__"
+	BrowserOnlyPrivateInputScope = NoPrivateInputScope
 	ContainerHandoffPath         = "/run/aact/vault.json"
 	ContainerHandoffTmpfs        = "/run/aact:rw,noexec,nosuid,nodev,size=16k,mode=1777"
 )
@@ -30,6 +31,12 @@ type ContainerHandoffIssuer interface {
 	BindContainerHandoff(containerID, token string) error
 	RevokeContainerHandoff(namespace, containerID string) error
 	RevokeContainerHandoffs(namespace string) error
+}
+
+// ContainerHandoffLabelBinder optionally attaches the Docker runtime's display
+// label to a bound credential.
+type ContainerHandoffLabelBinder interface {
+	BindContainerHandoffWithLabel(containerID, token, label string) error
 }
 
 // ScopedContainerHandoffIssuer issues tokens restricted to read-only access to
@@ -66,18 +73,29 @@ func WriteContainerHandoff(dst io.Writer, handoff ContainerHandoff) error {
 	return json.NewEncoder(dst).Encode(handoff)
 }
 
-func ReceiveContainerHandoff(src io.Reader, destination string) error {
-	decoder := json.NewDecoder(io.LimitReader(src, 16<<10))
+// ReadContainerHandoff validates the private bootstrap shared by managed clients.
+func ReadContainerHandoff(src io.Reader) (ContainerHandoff, error) {
+	const limit = 16 << 10
+	bounded := &io.LimitedReader{R: src, N: limit + 1}
+	decoder := json.NewDecoder(bounded)
 	decoder.DisallowUnknownFields()
 	var handoff ContainerHandoff
 	if err := decoder.Decode(&handoff); err != nil {
-		return err
+		return ContainerHandoff{}, err
 	}
 	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("unexpected data after vault handoff")
+	if err := decoder.Decode(&extra); err != io.EOF || bounded.N == 0 {
+		return ContainerHandoff{}, errors.New("invalid or oversized vault handoff")
 	}
 	if err := validateHandoff(handoff); err != nil {
+		return ContainerHandoff{}, err
+	}
+	return handoff, nil
+}
+
+func ReceiveContainerHandoff(src io.Reader, destination string) error {
+	handoff, err := ReadContainerHandoff(src)
+	if err != nil {
 		return err
 	}
 	if destination == "" {

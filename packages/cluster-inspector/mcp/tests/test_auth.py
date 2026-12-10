@@ -26,135 +26,147 @@ class Response:
     def __exit__(self,*args): pass
     def read(self): return json.dumps({"status":{"userInfo":{"username":self.username}}}).encode()
 
-def test_openshift_password_login_stores_token_and_prepare_renews_expired_cache(tmp_path, monkeypatch):
-    from urllib.error import HTTPError
-    bindir = tmp_path / "bin"; bindir.mkdir()
+def fixture_oc(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
     oc = bindir / "oc"
     oc.write_text('''#!/usr/bin/env python3
 import json, os, sys
-password = input("Password: ")
-if password != "synthetic-password": sys.exit(1)
+if input("Password: ") != "synthetic-password": sys.exit(1)
 path = sys.argv[sys.argv.index("--kubeconfig") + 1]
-token = "fresh-token"
-json.dump({"current-context":"c","clusters":[{"name":"c","cluster":{"server":"https://cluster.example.test"}}],"contexts":[{"name":"c","context":{"cluster":"c","user":"u"}}],"users":[{"name":"u","user":{"token":token}}]}, open(path, "w"))
+assert path.startswith("/dev/shm/")
+assert os.environ["HOME"] == os.path.dirname(path)
+json.dump({"current-context":"c","clusters":[{"name":"c","cluster":{"server":"https://cluster.example.test"}}],"contexts":[{"name":"c","context":{"cluster":"c","user":"u"}}],"users":[{"name":"u","user":{"token":"fresh-token"}}]}, open(path, "w"))
 ''')
     oc.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    req = request(tmp_path, {"username": "fixture-user", "password": "synthetic-password"}); req["action"] = "authenticate"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=Response()):
-        assert load_action().prepare_auth(req)["auth_required"] is False
-    cache = Path(req["state_dir"]) / "kubeconfig"
-    assert "fresh-token" in cache.read_text()
-    assert "synthetic-password" not in cache.read_text()
-    kubernetes_auth.write_token_kubeconfig("https://cluster.example.test", None, cache, "expired-token")
+
+
+def test_openshift_login_and_prepare_refresh_return_new_managed_credential(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    fixture_oc(tmp_path, monkeypatch)
+    req = request(tmp_path, {"username": "fixture-user", "password": "synthetic-password"})
+    req["action"] = "authenticate"
+    with patch.object(kubernetes_auth, "_open", return_value=Response("canonical-user")):
+        result = load_action().prepare_auth(req)
+    assert result["auth_required"] is False
+    assert result["managed_credential"]["mode"] == "openshift"
+    assert result["managed_credential"]["kubeconfig"]["users"][0]["user"]["token"] == "fresh-token"
+    assert "synthetic-password" not in json.dumps(result)
+    assert not Path(req["state_dir"]).exists()
+
+    req.update(action="prepare", managed_credential={
+        "mode": "openshift", "kubeconfig": kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "expired-token"),
+    })
+
     def probe(query, **kwargs):
         if query.get_header("Authorization") == "Bearer expired-token":
             raise HTTPError(query.full_url, 401, "expired", {}, None)
-        return Response()
-    req["action"] = "prepare"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=probe):
-        assert load_action().prepare_auth(req)["auth_required"] is False
-    assert "fresh-token" in cache.read_text()
+        return Response("canonical-user")
 
-def test_failed_openshift_login_preserves_cached_credentials_and_hides_password(tmp_path, monkeypatch):
-    bindir = tmp_path / "bin"; bindir.mkdir()
+    with patch.object(kubernetes_auth, "_open", side_effect=probe):
+        assert load_action().prepare_auth(req) == result
+    assert not Path(req["state_dir"]).exists()
+
+
+def test_failed_openshift_login_preserves_legacy_migration_source_and_hides_password(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
     oc = bindir / "oc"
     oc.write_text('#!/bin/sh\nread password\necho "$password" >&2\nexit 1\n')
     oc.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    req = request(tmp_path, {"username": "fixture-user", "password": "synthetic-password"}); req["action"] = "authenticate"
-    state = Path(req["state_dir"]); state.mkdir()
+    req = request(tmp_path, {"username": "fixture-user", "password": "synthetic-password"})
+    req["action"] = "authenticate"
+    state = Path(req["state_dir"])
+    state.mkdir()
     cache = state / "kubeconfig"
-    kubernetes_auth.write_token_kubeconfig("https://cluster.example.test", None, cache, "existing-token")
-    previous = cache.read_bytes()
+    previous = json.dumps(kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "existing-token"))
+    cache.write_text(previous)
     result = load_action().prepare_auth(req)
     assert result["auth_required"] is True
     assert "synthetic-password" not in json.dumps(result)
-    assert cache.read_bytes() == previous
+    assert "managed_credential" not in result
+    assert cache.read_text() == previous
 
-def test_prepare_switches_valid_cached_token_to_password_authentication(tmp_path, monkeypatch):
-    bindir = tmp_path / "bin"; bindir.mkdir()
-    oc = bindir / "oc"
-    oc.write_text('''#!/usr/bin/env python3
-import json, sys
-password = input("Password: ")
-if password != "synthetic-password": sys.exit(1)
-path = sys.argv[sys.argv.index("--kubeconfig") + 1]
-json.dump({"current-context":"c","clusters":[{"name":"c","cluster":{"server":"https://cluster.example.test"}}],"contexts":[{"name":"c","context":{"cluster":"c","user":"u"}}],"users":[{"name":"u","user":{"token":"password-token"}}]}, open(path, "w"))
-''')
-    oc.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    req = request(tmp_path, {"token": "old-token"}); req["action"] = "authenticate"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=Response()):
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        req["action"] = "prepare"; req["inputs"] = {"username":"fixture-user", "password":"synthetic-password"}
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        state = Path(req["state_dir"])
-        assert "password-token" in (state / "kubeconfig").read_text()
-        req["inputs"] = {"token":"direct-token"}
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        assert "direct-token" in (state / "kubeconfig").read_text()
+
+def test_prepare_switches_token_and_openshift_modes(tmp_path, monkeypatch):
+    fixture_oc(tmp_path, monkeypatch)
+    req = request(tmp_path, {"token": "old-token"})
+    req["action"] = "authenticate"
+    module = load_action()
+    with patch.object(kubernetes_auth, "_open", return_value=Response()):
+        result = module.prepare_auth(req)
+        req.update(action="prepare", inputs={"username": "fixture-user", "password": "synthetic-password"},
+                   managed_credential=result["managed_credential"])
+        password_auth = module.prepare_auth(req)
+        assert password_auth["managed_credential"]["mode"] == "openshift"
+        req.update(inputs={"token": "direct-token"}, managed_credential=password_auth["managed_credential"])
+        token_auth = module.prepare_auth(req)
+        assert token_auth["managed_credential"]["mode"] == "token"
+        assert token_auth["managed_credential"]["kubeconfig"]["users"][0]["user"]["token"] == "direct-token"
+
 
 def test_prepare_switches_between_token_and_kubeconfig(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    req = request(tmp_path, {"token":"direct-token"}); req["action"] = "authenticate"
+
+    req = request(tmp_path, {"token": "direct-token"})
+    req["action"] = "authenticate"
     source = tmp_path / "source"
-    kubernetes_auth.write_token_kubeconfig("https://cluster.example.test", None, source, "imported-token")
+    source.write_text(json.dumps(kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "imported-token")))
+
     def kubectl(args, **kwargs):
         if "view" in args:
             return SimpleNamespace(stdout=source.read_text())
-        return SimpleNamespace(stdout=json.dumps({"status":{"userInfo":{"username":"synthetic-user"}}}))
-    monkeypatch.setattr(kubernetes_auth.subprocess, "run", kubectl)
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=Response()):
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        state = Path(req["state_dir"]); req["action"] = "prepare"; req["inputs"] = {"kubeconfig":str(source)}
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        assert "imported-token" in (state / "kubeconfig").read_text()
-        req["inputs"] = {"token":"direct-token"}
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        assert "direct-token" in (state / "kubeconfig").read_text()
+        return SimpleNamespace(stdout=json.dumps({"status": {"userInfo": {"username": "synthetic-user"}}}))
 
-def test_password_refresh_after_cluster_returns_canonical_username(tmp_path, monkeypatch):
-    import config
-    import server
-    bindir = tmp_path / "bin"; bindir.mkdir()
-    oc = bindir / "oc"
-    oc.write_text('''#!/usr/bin/env python3
-import json, sys
-if input("Password: ") != "synthetic-password": sys.exit(1)
-path = sys.argv[sys.argv.index("--kubeconfig") + 1]
-json.dump({"current-context":"c","clusters":[{"name":"c","cluster":{"server":"https://cluster.example.test"}}],"contexts":[{"name":"c","context":{"cluster":"c","user":"u"}}],"users":[{"name":"u","user":{"token":"fresh-token"}}]}, open(path, "w"))
-''')
-    oc.chmod(0o755)
-    kubectl = bindir / "kubectl"
-    kubectl.write_text('''#!/usr/bin/env python3
-import os, sys
-if "expired-token" in open(os.environ["KUBECONFIG"]).read():
- print("Unauthorized", file=sys.stderr); sys.exit(1)
-print('{"kind":"Pod"}')
-''')
-    kubectl.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    req = request(tmp_path, {"username":"initial-user", "password":"synthetic-password"}); req["action"] = "authenticate"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=Response("initial-user")):
-        assert load_action().prepare_auth(req)["auth_required"] is False
+    monkeypatch.setattr(kubernetes_auth.subprocess, "run", kubectl)
+    module = load_action()
+    with patch.object(kubernetes_auth, "_open", return_value=Response()):
+        result = module.prepare_auth(req)
+        req.update(action="prepare", inputs={"kubeconfig": str(source)}, managed_credential=result["managed_credential"])
+        imported = module.prepare_auth(req)
+        assert imported["managed_credential"]["mode"] == "kubeconfig"
+        assert imported["managed_credential"]["kubeconfig"]["users"][0]["user"]["token"] == "imported-token"
+        req.update(inputs={"token": "direct-token"}, managed_credential=imported["managed_credential"])
+        token = module.prepare_auth(req)
+        assert token["managed_credential"]["kubeconfig"]["users"][0]["user"]["token"] == "direct-token"
+    assert not Path(req["state_dir"]).exists()
+
+
+def test_prepare_returns_safe_legacy_cache_for_vault_migration(tmp_path):
+    req = request(tmp_path)
     state = Path(req["state_dir"])
-    req["action"] = "prepare"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=Response("canonical-user")):
-        assert load_action().prepare_auth(req)["auth_required"] is False
-        credential = state / "kubeconfig"
-        kubernetes_auth.write_token_kubeconfig("https://cluster.example.test", None, credential, "expired-token")
-        monkeypatch.setenv("KUBECONFIG", str(credential)); monkeypatch.setenv("CLUSTER_INSPECTOR_STATE", str(state))
-        profile = config.load_profile(Path(req["target"]["path"]))
-        profile.cluster["login_username"] = "initial-user"
-        with patch.object(server, "PROFILE", profile), patch.object(server, "_vault_password", return_value="synthetic-password"):
-            assert server.get_resource("pods", "example", "app")["resource"]["kind"] == "Pod"
+    state.mkdir()
+    config = kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "legacy-token")
+    cache = state / "kubeconfig"
+    cache.write_text(json.dumps(config))
+    with patch.object(kubernetes_auth, "_open", return_value=Response()):
+        result = load_action().prepare_auth(req)
+    assert result == {"auth_required": False, "managed_credential": {"mode": "token", "kubeconfig": config}}
+    assert json.loads(cache.read_text()) == config
+
+
+@pytest.mark.parametrize("field", ["exec", "Exec", "TokenFile"])
+def test_prepare_rejects_legacy_cache_with_external_credential(field, tmp_path):
+    req = request(tmp_path)
+    state = Path(req["state_dir"])
+    state.mkdir()
+    config = kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "legacy-token")
+    config["users"][0]["user"][field] = {"command": "do-not-run"}
+    (state / "kubeconfig").write_text(json.dumps(config))
+    with patch.object(kubernetes_auth, "_open") as network:
+        result = load_action().prepare_auth(req)
+    network.assert_not_called()
+    assert result["auth_required"]
+    assert "managed_credential" not in result
 
 def test_prepare_without_cache_requires_auth_and_ignores_host_default(tmp_path,monkeypatch):
     host=tmp_path/"home/.kube"; host.mkdir(parents=True); (host/"config").write_text("must never read")
     monkeypatch.setenv("HOME",str(host.parent))
     module=load_action()
-    with patch.object(kubernetes_auth.urllib.request,"urlopen") as network:
+    with patch.object(kubernetes_auth, "_open") as network:
         assert module.prepare_auth(request(tmp_path)) == {"auth_required":True}
         network.assert_not_called()
 
@@ -163,55 +175,89 @@ def test_authenticate_without_explicit_credential_returns_actionable_error(tmp_p
     with pytest.raises(ValueError,match="Enter a Token or select a source kubeconfig"):
         load_action().prepare_auth(req)
 
-def test_explicit_token_auth_writes_private_target_cache_and_prepares_again(tmp_path):
-    module=load_action(); req=request(tmp_path,{"token":"synthetic-token"}); req["action"]="authenticate"
-    with patch.object(kubernetes_auth.urllib.request,"urlopen",return_value=Response()):
-        assert module.prepare_auth(req) == {"auth_required":False}
-        cache=Path(req["state_dir"])/"kubeconfig"
-        assert cache.stat().st_mode & 0o777 == 0o600
-        assert json.loads(cache.read_text())["clusters"][0]["cluster"]["server"] == "https://cluster.example.test"
-        req["inputs"]={};req["action"]="prepare"
-        assert module.prepare_auth(req) == {"auth_required":False}
+def test_explicit_token_auth_returns_private_handoff_and_prepares_again(tmp_path):
+    module = load_action()
+    req = request(tmp_path, {"token": "synthetic-token"})
+    req["action"] = "authenticate"
+    with patch.object(kubernetes_auth, "_open", return_value=Response()):
+        result = module.prepare_auth(req)
+        assert result["auth_required"] is False
+        managed = result["managed_credential"]
+        assert managed["mode"] == "token"
+        assert managed["kubeconfig"]["clusters"][0]["cluster"]["server"] == "https://cluster.example.test"
+        assert managed["kubeconfig"]["users"][0]["user"]["token"] == "synthetic-token"
+        assert not (Path(req["state_dir"]) / "kubeconfig").exists()
+        req.update(inputs={}, action="prepare", managed_credential=managed)
+        assert module.prepare_auth(req) == {"auth_required": False}
 
-def test_invalid_replacement_token_preserves_previous_credential(tmp_path):
+
+def test_invalid_replacement_token_returns_no_new_managed_credential(tmp_path):
     from urllib.error import HTTPError
-    module=load_action(); req=request(tmp_path,{"token":"good"}); req["action"]="authenticate"
-    with patch.object(kubernetes_auth.urllib.request,"urlopen",return_value=Response()): module.prepare_auth(req)
-    before=(Path(req["state_dir"])/"kubeconfig").read_bytes()
-    req["inputs"]["token"]="bad"
-    with patch.object(kubernetes_auth.urllib.request,"urlopen",side_effect=HTTPError("https://cluster.example.test",401,"invalid",{},None)):
-        assert module.prepare_auth(req) == {"auth_required":True, "diagnostic":"Kubernetes API rejected credentials (HTTP 401)."}
-    assert (Path(req["state_dir"])/"kubeconfig").read_bytes() == before
+
+    module = load_action()
+    req = request(tmp_path, {"token": "good"})
+    req["action"] = "authenticate"
+    with patch.object(kubernetes_auth, "_open", return_value=Response()):
+        req["managed_credential"] = module.prepare_auth(req)["managed_credential"]
+    req["inputs"]["token"] = "bad"
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError("https://cluster.example.test", 401, "invalid", {}, None)):
+        assert module.prepare_auth(req) == {"auth_required": True, "diagnostic": "Kubernetes API rejected credentials (HTTP 401)."}
 
 def test_explicit_kubeconfig_requires_selected_api_match(tmp_path):
     module=load_action(); req=request(tmp_path)
     source=tmp_path/"source-kubeconfig"
-    kubernetes_auth.write_token_kubeconfig("https://another.example.test",None,source,"synthetic-token")
+    source.write_text(json.dumps(kubernetes_auth.token_kubeconfig("https://another.example.test", None, "synthetic-token")))
     req["inputs"]={"kubeconfig":str(source)};req["action"]="authenticate"
     with pytest.raises(ValueError,match="configured API"):
         module.prepare_auth(req)
     assert not (Path(req["state_dir"])/"kubeconfig").exists()
 
-def test_explicit_default_kubeconfig_is_imported_into_target_state(tmp_path, monkeypatch):
-    import kubernetes_auth
+def test_explicit_default_kubeconfig_is_returned_for_vault_storage(tmp_path, monkeypatch):
+    import subprocess
     from types import SimpleNamespace
-    home=tmp_path/"home"; default=home/".kube"/"config"
-    default.parent.mkdir(parents=True); default.write_text("synthetic fixture")
-    alias=tmp_path/"selected"; alias.symlink_to(default)
-    monkeypatch.setattr(Path,"home",classmethod(lambda cls: home))
-    config={"clusters":[{"name":"c","cluster":{"server":"https://cluster.example.test"}}],"users":[{"name":"u","user":{"token":"synthetic"}}],"contexts":[{"name":"x","context":{"cluster":"c","user":"u"}}],"current-context":"x"}
-    def kubectl(args,**kwargs):
-        if "view" in args:
-            assert args[args.index("--kubeconfig")+1] == str(alias)
-            return SimpleNamespace(stdout=json.dumps(config))
-        return SimpleNamespace(stdout=json.dumps({"status":{"userInfo":{"username":"explicit-user"}}}))
-    monkeypatch.setattr(kubernetes_auth.subprocess,"run",kubectl)
-    req=request(tmp_path,{"kubeconfig":str(alias)});req["action"]="authenticate"
-    assert load_action().prepare_auth(req) == {"auth_required":False}
-    managed=Path(req["state_dir"])/"kubeconfig"
-    assert managed.stat().st_mode & 0o777 == 0o600
-    assert json.loads(managed.read_text()) == config
-    assert default.read_text() == "synthetic fixture"
+
+    home = tmp_path / "home"
+    default = home / ".kube" / "config"
+    default.parent.mkdir(parents=True)
+    contents = """apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://cluster.example.test
+users:
+- name: u
+  user:
+    token: synthetic
+contexts:
+- name: x
+  context:
+    cluster: c
+    user: u
+current-context: x
+"""
+    default.write_text(contents)
+    alias = tmp_path / "selected"
+    alias.symlink_to(default)
+    run = subprocess.run
+
+    def kubectl(args, **options):
+        if "whoami" in args:
+            return SimpleNamespace(stdout=json.dumps({"status": {"userInfo": {"username": "explicit-user"}}}))
+        return run(args, **options)
+
+    monkeypatch.setattr(kubernetes_auth.subprocess, "run", kubectl)
+    req = request(tmp_path, {"kubeconfig": str(alias)})
+    req["action"] = "authenticate"
+    result = load_action().prepare_auth(req)
+    assert result["auth_required"] is False
+    managed = result["managed_credential"]
+    assert managed["mode"] == "kubeconfig"
+    assert managed["kubeconfig"]["users"][0]["user"]["token"] == "synthetic"
+    assert managed["kubeconfig"]["clusters"][0]["cluster"]["server"] == "https://cluster.example.test"
+    assert not (Path(req["state_dir"]) / "kubeconfig").exists()
+    assert default.read_text() == contents
+
 
 def test_unknown_database_selection_rejected_without_auth_lookup(tmp_path):
     module=load_action();req=request(tmp_path,{"connections":["unknown/tenant"]})
@@ -223,7 +269,7 @@ def test_rejected_token_reports_http_cause_without_echoing_token():
     from urllib.error import HTTPError
 
     token = "synthetic-secret-token"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 401, "Unauthorized", {}, None
     )):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, token)
@@ -236,7 +282,7 @@ def test_rejected_token_reports_http_cause_without_echoing_token():
 def test_unreachable_kubernetes_api_reports_network_cause():
     from urllib.error import URLError
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=URLError("connection refused")):
+    with patch.object(kubernetes_auth, "_open", side_effect=URLError("connection refused")):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
     assert result.status == "unknown"
@@ -249,7 +295,7 @@ def test_malformed_kubernetes_auth_response_reports_parse_cause():
         def read(self):
             return b"not-json"
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=MalformedResponse()):
+    with patch.object(kubernetes_auth, "_open", return_value=MalformedResponse()):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
     assert result.status == "unknown"
@@ -262,7 +308,7 @@ def test_auth_action_includes_primary_auth_diagnostic(tmp_path):
 
     req = request(tmp_path, {"token": "synthetic-secret-token"})
     req["action"] = "authenticate"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 401, "Unauthorized", {}, io.BytesIO(b"synthetic-secret-token\ninjected control text")
     )):
         result = load_action().prepare_auth(req)
@@ -275,12 +321,12 @@ def test_auth_action_includes_primary_auth_diagnostic(tmp_path):
 def test_forbidden_optional_identity_probe_is_labeled_secondary():
     from urllib.error import HTTPError
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 403, "Forbidden", {}, None
     )):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
-    assert result.status == "valid"
+    assert result.status == "inconclusive"
     assert result.diagnostic.startswith("Secondary:")
     assert "HTTP 403" in result.diagnostic
 
@@ -290,7 +336,7 @@ def test_invalid_kubernetes_response_shape_keeps_malformed_response_cause():
         def read(self):
             return b'{"status": null}'
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", return_value=WrongShapeResponse()):
+    with patch.object(kubernetes_auth, "_open", return_value=WrongShapeResponse()):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
     assert result.status == "unknown"
@@ -317,7 +363,7 @@ def test_kubeconfig_validation_error_retains_kubectl_exit_status_without_secret(
 
     monkeypatch.setattr(kubernetes_auth.subprocess, "run", fail_whoami)
     with pytest.raises(ValueError) as exc:
-        kubernetes_auth.copy_kubeconfig(source, tmp_path / "managed", "https://cluster.example.test")
+        kubernetes_auth.prepare_kubeconfig_auth(source, "https://cluster.example.test")
 
     assert "kubectl auth whoami" in str(exc.value)
     assert "exit 7" in str(exc.value)
@@ -328,7 +374,7 @@ def test_tls_failure_reports_validation_cause_without_token():
     import ssl
 
     secret = "synthetic-secret-token"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=ssl.SSLCertVerificationError("certificate verify failed")):
+    with patch.object(kubernetes_auth, "_open", side_effect=ssl.SSLCertVerificationError("certificate verify failed")):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, secret)
 
     assert result.status == "unknown"
@@ -337,7 +383,7 @@ def test_tls_failure_reports_validation_cause_without_token():
 
 
 def test_cancelled_kubernetes_probe_keeps_interruption_cause():
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=InterruptedError()):
+    with patch.object(kubernetes_auth, "_open", side_effect=InterruptedError()):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
     assert result.status == "unknown"
@@ -351,7 +397,7 @@ def test_expired_local_claim_does_not_turn_server_401_into_expiry_claim():
     claims = {"sub": "system:serviceaccount:sample:agent", "exp": 1}
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     token = f"header.{payload}.signature"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 401, "Unauthorized", {}, None
     )):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, token)
@@ -381,7 +427,7 @@ def test_malformed_explicit_kubeconfig_reports_kubectl_failure_without_secret(tm
 
 @pytest.mark.parametrize("ca_data", ["%%%", "bm90IGEgcGVt"])
 def test_invalid_local_ca_is_not_reported_as_server_response_error(ca_data):
-    with patch.object(kubernetes_auth.urllib.request, "urlopen") as network:
+    with patch.object(kubernetes_auth, "_open") as network:
         result = kubernetes_auth.check_token("https://cluster.example.test", ca_data, "synthetic-token")
 
     assert result.status == "unknown"
@@ -394,12 +440,12 @@ def test_forbidden_self_subject_review_does_not_claim_authentication():
     from urllib.error import HTTPError
     import io
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 403, "Forbidden", {}, io.BytesIO(b"untrusted body with synthetic-token")
     )):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
 
-    assert result.status == "valid"
+    assert result.status == "inconclusive"
     assert result.diagnostic == "Secondary: SelfSubjectReview was denied (HTTP 403); authentication could not be confirmed by this probe."
     assert "authenticated" not in result.diagnostic.lower()
     assert "synthetic-token" not in result.diagnostic
@@ -410,7 +456,7 @@ def test_http_error_body_is_not_trusted_as_authentication_diagnostic():
     import io
 
     body = b"synthetic-token, malformed server detail, injected control text"
-    with patch.object(kubernetes_auth.urllib.request, "urlopen", side_effect=HTTPError(
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
         "https://cluster.example.test", 401, "Unauthorized", {}, io.BytesIO(body)
     )):
         result = kubernetes_auth.check_token("https://cluster.example.test", None, "synthetic-token")
@@ -426,7 +472,7 @@ def test_auth_action_preserves_local_ca_configuration_diagnostic(tmp_path):
     target.write_text('[mcp]\nlocal_port=8765\n[cluster]\napi_server="https://cluster.example.test"\nca_data="%%%"\n')
     req["action"] = "authenticate"
 
-    with patch.object(kubernetes_auth.urllib.request, "urlopen") as network:
+    with patch.object(kubernetes_auth, "_open") as network:
         result = load_action().prepare_auth(req)
 
     assert result == {
@@ -434,3 +480,174 @@ def test_auth_action_preserves_local_ca_configuration_diagnostic(tmp_path):
         "diagnostic": "Kubernetes CA certificate configuration is invalid: Invalid certificate authority data",
     }
     network.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement_name", ["agent", "different-user"])
+def test_managed_service_account_renewal_only_replaces_the_token_for_same_identity(replacement_name):
+    import base64
+    import time
+
+    def token(name, lifetime):
+        claims = {"sub": f"system:serviceaccount:example:{name}", "exp": int(time.time()) + lifetime}
+        claims64 = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"header.{claims64}.signature"
+
+    api = "https://cluster.example.test"
+    previous_token = token("agent", 60)
+    replacement = token(replacement_name, 180)
+    document = kubernetes_auth.token_kubeconfig(api, None, previous_token)
+    original = {"mode": "token", "kubeconfig": document}
+    saved = [original]
+
+    def retrieve():
+        value = json.dumps(saved[-1])
+        return value, json.loads(value)
+
+    def replace(previous, credential):
+        assert previous == json.dumps(saved[-1])
+        saved.append(credential)
+        return True
+
+    class TokenResponse(Response):
+        def read(self):
+            return json.dumps({"status": {"token": replacement}}).encode()
+
+    def request_token(query, **kwargs):
+        assert query.full_url == f"{api}/api/v1/namespaces/example/serviceaccounts/agent/token"
+        assert query.get_header("Authorization") == "Bearer " + saved[-1]["kubeconfig"]["users"][0]["user"]["token"]
+        return TokenResponse()
+
+    with patch.object(kubernetes_auth, "_open", side_effect=request_token):
+        worker = kubernetes_auth.start_token_renewal(retrieve, replace, api, None)
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    if replacement_name == "agent":
+        assert saved == [original, {"mode": "token", "kubeconfig": kubernetes_auth.token_kubeconfig(api, None, replacement)}]
+    else:
+        assert saved == [original]
+
+
+@pytest.mark.parametrize("username, groups", [("system:anonymous", []), (None, []), ("other", ["system:unauthenticated"])])
+def test_explicit_token_is_not_saved_without_a_confirmed_identity(tmp_path, username, groups):
+    class IdentityResponse(Response):
+        def read(self):
+            info = {"username": username, "groups": groups}
+            return json.dumps({"status": {"userInfo": info}}).encode()
+
+    req = request(tmp_path, {"token": "synthetic-token"})
+    req["action"] = "authenticate"
+    with patch.object(kubernetes_auth, "_open", return_value=IdentityResponse()):
+        result = load_action().prepare_auth(req)
+    assert result["auth_required"] is True
+    assert "managed_credential" not in result
+
+
+def test_forbidden_identity_probe_allows_existing_vault_credential_only(tmp_path):
+    from urllib.error import HTTPError
+
+    token = "fixture-token"
+    config = kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, token)
+    req = request(tmp_path, {"token": token})
+    req["action"] = "authenticate"
+    with patch.object(kubernetes_auth, "_open", side_effect=HTTPError(
+            "https://cluster.example.test", 403, "Forbidden", {}, None)):
+        result = load_action().prepare_auth(req)
+        assert result["auth_required"] is True
+        assert "managed_credential" not in result
+        req.update(action="prepare", inputs={})
+        state = Path(req["state_dir"])
+        state.mkdir()
+        (state / "kubeconfig").write_text(json.dumps(config))
+        result = load_action().prepare_auth(req)
+        assert result["auth_required"] is True
+        assert "managed_credential" not in result
+        req["managed_credential"] = {"mode": "token", "kubeconfig": config}
+        result = load_action().prepare_auth(req)
+        assert result["auth_required"] is False
+        assert "managed_credential" not in result
+
+
+def test_import_rejects_external_file_before_authenticating(tmp_path, monkeypatch):
+    import subprocess
+
+    external = tmp_path / "other-file"
+    external.write_text("must not be imported")
+    source = tmp_path / "source"
+    config = kubernetes_auth.token_kubeconfig("https://cluster.example.test", None, "fixture-token")
+    config["clusters"][0]["cluster"]["certificate-authority"] = str(external)
+    source.write_text(json.dumps(config))
+    run = subprocess.run
+
+    def cli(args, **options):
+        if "whoami" in args:
+            pytest.fail("external kubeconfig reached the identity probe")
+        return run(args, **options)
+
+    monkeypatch.setattr(kubernetes_auth.subprocess, "run", cli)
+    req = request(tmp_path, {"kubeconfig": str(source)})
+    req["action"] = "authenticate"
+    with pytest.raises(ValueError, match="external credential file"):
+        load_action().prepare_auth(req)
+
+
+def test_kubernetes_credentials_are_not_forwarded_on_redirect(monkeypatch):
+    import base64
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import time
+
+    api_requests = []
+    destination_requests = []
+
+    class Destination(BaseHTTPRequestHandler):
+        def do_GET(self):
+            destination_requests.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(Response().read())
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):
+            api_requests.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{destination.server_port}/")
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Destination) as destination, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Redirect) as api:
+        servers = (destination, api)
+        threads = [Thread(target=server.serve_forever, daemon=True) for server in servers]
+        for thread in threads:
+            thread.start()
+        try:
+            # Exercise the real HTTP transport with two loopback origins.
+            monkeypatch.setattr(kubernetes_auth, "_validate_api", lambda address: address)
+            address = f"http://127.0.0.1:{api.server_port}"
+            result = kubernetes_auth.check_token(address, None, "synthetic-token")
+            claims = {"sub": "system:serviceaccount:example:agent", "exp": int(time.time()) + 60}
+            claims64 = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            token = f"header.{claims64}.signature"
+            credential = {"mode": "token", "kubeconfig": kubernetes_auth.token_kubeconfig(address, None, token)}
+            saved = []
+            worker = kubernetes_auth.start_token_renewal(
+                lambda: (json.dumps(credential), json.loads(json.dumps(credential))),
+                lambda _, value: saved.append(value),
+                address,
+                None,
+            )
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+        finally:
+            for server in servers:
+                server.shutdown()
+            for thread in threads:
+                thread.join()
+
+    assert api_requests == [
+        "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+        "/api/v1/namespaces/example/serviceaccounts/agent/token",
+    ]
+    assert destination_requests == []
+    assert result.status == "unknown"
+    assert "HTTP 302" in result.diagnostic
+    assert saved == []

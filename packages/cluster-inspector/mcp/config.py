@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import base64
-import json
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -175,32 +174,3 @@ def validate_selections(profile: ClusterProfile, selections: list[str]) -> set[s
     unknown = set(selections) - known
     if unknown: raise ValueError("Unknown database tenant selection: " + ", ".join(sorted(unknown)))
     return set(selections)
-
-def write_auth_file(path: Path, content: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as stream: stream.write(content)
-    os.chmod(path, 0o600)
-    return path
-
-def materialize_kubeconfig(profile: ClusterProfile, state_directory: Path, token: str | None = None) -> Path:
-    """Write a target-scoped kubeconfig using only the configured API URI and TUI token."""
-    if not token:
-        existing = Path(state_directory) / "kubeconfig"
-        if existing.is_file():
-            return existing
-        raise ValueError("No target-scoped Kubernetes credentials are available")
-    cluster = {"server": profile.api_server}
-    if profile.cluster.get("ca_data"):
-        cluster["certificate-authority-data"] = profile.cluster["ca_data"]
-    result = {
-        "apiVersion": "v1",
-        "kind": "Config",
-        "clusters": [{"name": "selected", "cluster": cluster}],
-        "users": [{"name": "selected", "user": {"token": token}}],
-        "contexts": [{"name": "selected", "context": {"cluster": "selected", "user": "selected"}}],
-        "current-context": "selected",
-    }
-    path = Path(state_directory) / "kubeconfig"
-    return write_auth_file(path, json.dumps(result, sort_keys=True) + "\n")

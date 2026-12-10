@@ -299,6 +299,8 @@ are under `scripts/keyring/`.
 
 ## Log in to an MCP
 
+For user verification of protected MCP operations, see [Approving managed MCP operations](docs/approval.md).
+
 MCPs can declare a Login action in their Capability Pack. In the TUI, open the
 capability instance, select the relevant MCP profile, and choose **Login** in
 its Runtime actions. Save valid inputs first. A host-side Login action can run
@@ -328,14 +330,22 @@ tests under `test/integration/`.
 go -C test test ./...
 go vet ./main/...
 go -C test test -race ./...
-goreleaser release --snapshot --clean
+AACT_IMAGE_OWNER=paulharkink ./scripts/snapshot-release.sh --clean
 ```
 
 GoReleaser builds all six platform/architecture combinations with
 `CGO_ENABLED=0`, packages the manager, helpers, package resources, and license
 notices, and generates `checksums.txt`. Use `--snapshot` to build without
-publishing. Unpack an archive and run its `bin/aact`; keep the `packages`
-directory next to `bin`.
+publishing. Build all six archives on macOS with Apple Command Line Tools, or
+set `AACT_MACOS_PROMPT` on Linux to the absolute path of a trusted universal
+prompt built from the same source revision with
+`scripts/approval/build-macos-prompt.sh` on macOS.
+
+Unpack an archive and run its `bin/aact`. Keep the `packages` directory next to
+`bin`. The two Linux container helper binaries are available in `dist/helpers`.
+MCP authors can bake or mount the matching `approval-linux-amd64` or
+`approval-linux-arm64` binary at `/usr/bin/approval` in a container.
+See [native approval setup](scripts/approval/README.md) for the host prompts.
 `AACT_BUNDLED_ROOT` can override the package directory during development.
 
 Docker verification uses synthetic fixtures, no live service credentials:

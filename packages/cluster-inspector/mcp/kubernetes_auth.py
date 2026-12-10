@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import ssl
@@ -21,6 +22,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+from kube_credentials import no_redirect_opener, sealed_kubeconfig, temporary_login_directory
+
 
 
 @dataclass(frozen=True)
@@ -33,9 +36,10 @@ class ServiceAccountIdentity:
 
 @dataclass(frozen=True)
 class AuthCheck:
-    status: Literal["valid", "invalid", "unknown"]
+    status: Literal["valid", "invalid", "unknown", "inconclusive"]
     username: str | None
     diagnostic: str | None = None
+    credential: dict | None = None
 
 
 def decode_service_account_token(token: str, now: float | None = None) -> ServiceAccountIdentity:
@@ -51,15 +55,16 @@ def decode_service_account_token(token: str, now: float | None = None) -> Servic
         if not isinstance(subject, str) or not subject.startswith(prefix):
             raise ValueError
         fields = subject[len(prefix):].split(":")
-        if len(fields) != 2 or not all(fields):
+        if len(fields) != 2 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", fields[0]) or not all(
+                re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", label) for label in fields[1].split(".")):
             raise ValueError
         expiry = claims.get("exp")
-        if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
+        if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
             raise ValueError("exp must be a numeric timestamp")
         if expiry <= (time.time() if now is None else now):
             raise ValueError("service account token is expired")
         return ServiceAccountIdentity(subject, fields[0], fields[1], float(expiry))
-    except (ValueError, TypeError, KeyError, UnicodeError, json.JSONDecodeError) as error:
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
         if isinstance(error, ValueError) and str(error) in {"service account token is expired", "exp must be a numeric timestamp"}:
             raise
         raise ValueError("malformed or non-service-account token") from None
@@ -87,6 +92,20 @@ def _ssl_context(ca_data: str | None, verify_x509_strict: bool = True) -> ssl.SS
     return context
 
 
+def _authenticated_username(info: dict) -> str | None:
+    username = info.get("username")
+    groups = info.get("groups", [])
+    if not isinstance(username, str) or not username.strip() or username.strip() == "system:anonymous":
+        return None
+    if not isinstance(groups, list) or any(not isinstance(group, str) or group.strip() == "system:unauthenticated" for group in groups):
+        return None
+    return username.strip()
+
+
+def _open(request: urllib.request.Request, *, timeout: float, context: ssl.SSLContext):
+    return no_redirect_opener(context).open(request, timeout=timeout)
+
+
 def check_token(api_server: str, ca_data: str | None, token: str, timeout: float = 5.0, verify_x509_strict: bool = True) -> AuthCheck:
     api = _validate_api(api_server)
     body = json.dumps({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"}).encode()
@@ -96,16 +115,17 @@ def check_token(api_server: str, ca_data: str | None, token: str, timeout: float
     except (ValueError, UnicodeError, ssl.SSLError) as error:
         return AuthCheck("unknown", None, f"Kubernetes CA certificate configuration is invalid: {_safe_exception(error)}")
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+        with _open(request, timeout=timeout, context=context) as response:
             data = json.loads(response.read())
-        username = data.get("status", {}).get("userInfo", {}).get("username")
-        return AuthCheck("valid", username if isinstance(username, str) else None)
+        username = _authenticated_username(data.get("status", {}).get("userInfo", {}))
+        if username is None:
+            return AuthCheck("invalid", None, "Kubernetes API did not confirm an authenticated identity.")
+        return AuthCheck("valid", username)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             return AuthCheck("invalid", None, "Kubernetes API rejected credentials (HTTP 401).")
         if error.code == 403:
-            # Keep historical readiness behavior, but do not claim the credential authenticated.
-            return AuthCheck("valid", None, "Secondary: SelfSubjectReview was denied (HTTP 403); authentication could not be confirmed by this probe.")
+            return AuthCheck("inconclusive", None, "Secondary: SelfSubjectReview was denied (HTTP 403); authentication could not be confirmed by this probe.")
         return AuthCheck("unknown", None, f"Kubernetes API authentication probe failed (HTTP {error.code}).")
     except InterruptedError:
         return AuthCheck("unknown", None, "Kubernetes API authentication probe was interrupted.")
@@ -153,17 +173,18 @@ def _private_write(destination: Path, content: bytes, *, private_parent: bool = 
     return destination
 
 
-def _load_kubeconfig(path: Path) -> dict:
-    """Load JSON directly or normalize an explicit YAML kubeconfig with kubectl."""
-    try:
-        value = json.loads(Path(path).read_text())
-        if isinstance(value, dict):
-            return value
-    except (OSError, json.JSONDecodeError):
-        pass
+def _load_kubeconfig(path: Path, *, normalize: bool = False) -> dict:
+    """Load or normalize kubeconfig without dereferencing any external files."""
+    if not normalize:
+        try:
+            value = json.loads(Path(path).read_text())
+            if isinstance(value, dict):
+                return value
+        except (OSError, json.JSONDecodeError):
+            pass
     try:
         result = subprocess.run(
-            ["kubectl", "config", "view", "--raw", "--flatten", "--minify", "--kubeconfig", str(path), "-o", "json"],
+            ["kubectl", "config", "view", "--raw", "--minify", "--kubeconfig", str(path), "-o", "json"],
             check=True, capture_output=True, text=True, timeout=15,
         )
         value = json.loads(result.stdout)
@@ -176,13 +197,18 @@ def _load_kubeconfig(path: Path) -> dict:
         raise ValueError("Could not parse explicit kubeconfig: invalid or unreadable kubeconfig data.") from error
 
 
-def write_token_kubeconfig(api_server: str, ca_data: str | None, destination: Path, token: str) -> Path:
+def token_kubeconfig(api_server: str, ca_data: str | None, token: str) -> dict:
     api = _validate_api(api_server)
     cluster = {"server": api}
     if ca_data:
         cluster["certificate-authority-data"] = ca_data
-    document = {"apiVersion": "v1", "kind": "Config", "clusters": [{"name": "selected", "cluster": cluster}], "users": [{"name": "selected", "user": {"token": token}}], "contexts": [{"name": "selected", "context": {"cluster": "selected", "user": "selected"}}], "current-context": "selected"}
-    return _private_write(Path(destination), (json.dumps(document, sort_keys=True) + "\n").encode())
+    return {
+        "apiVersion": "v1", "kind": "Config",
+        "clusters": [{"name": "selected", "cluster": cluster}],
+        "users": [{"name": "selected", "user": {"token": token}}],
+        "contexts": [{"name": "selected", "context": {"cluster": "selected", "user": "selected"}}],
+        "current-context": "selected",
+    }
 
 
 def resolve_runtime_kubeconfig(api_server: str) -> Path | None:
@@ -231,243 +257,174 @@ def resolve_runtime_kubeconfig(api_server: str) -> Path | None:
     raise ValueError("MCP_KUBERNETES_AUTH_MODE must be service_account or kubeconfig")
 
 
-def _ensure_target_path(state_directory: Path, credential_path: Path) -> tuple[Path, Path]:
-    state = Path(state_directory).resolve()
-    credential = Path(credential_path).resolve()
-    if credential.parent != state:
-        raise ValueError("Credential file must be directly inside its target state directory")
-    if credential.name in {"auth.json", ".", ".."}:
-        raise ValueError("Invalid credential filename")
-    return state, credential
-
-
-def _marker(state: Path, mode: str, username: str, identity: ServiceAccountIdentity | None = None) -> None:
-    data = {"mode": mode, "username": username}
-    if identity:
-        data.update({"namespace": identity.namespace, "service_account": identity.name, "expires_at": identity.expires_at})
-    _private_write(state / "auth.json", (json.dumps(data, sort_keys=True, indent=2) + "\n").encode())
-
-
-def copy_kubeconfig(source: Path, destination: Path, expected_api_server: str) -> str:
-    source, destination = Path(source), Path(destination)
-    expected_api_server = _validate_api(expected_api_server)
-    if not source.is_file():
-        raise ValueError("Selected kubeconfig does not exist")
+def _selected_config(config: dict) -> tuple[dict, dict]:
     try:
-        result = subprocess.run(["kubectl", "config", "view", "--raw", "--flatten", "--minify", "--kubeconfig", str(source), "-o", "json"], check=True, capture_output=True, text=True, timeout=15)
-        config = json.loads(result.stdout)
-        users = config.get("users") or []
-        if not users or not isinstance(users[0].get("user"), dict):
-            raise ValueError("Selected kubeconfig has no supported user credentials")
-        user = users[0]["user"]
-        if "exec" in user or "auth-provider" in user:
-            raise ValueError("Exec and auth-provider kubeconfig credentials are unsupported")
-        clusters = config.get("clusters") or []
-        cluster = clusters[0].get("cluster", {}) if clusters else {}
-        if not clusters or cluster.get("server", "").rstrip("/") != expected_api_server:
-            raise ValueError("Selected kubeconfig does not target the configured API server")
-        if any(key in cluster for key in ("certificate-authority",)) or any(key in user for key in ("client-certificate", "client-key", "tokenFile")):
-            raise ValueError("Selected kubeconfig contains an unflattened external credential file")
-        if not any(key in user for key in ("token", "tokenFile", "client-certificate-data")):
-            raise ValueError("Selected kubeconfig has no supported credentials")
-        # Validate a private candidate before replacing an existing target cache.
-        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix=".kubeconfig-validation-", dir=destination.parent)
-        os.close(fd)
-        candidate = Path(name)
+        context, = config["contexts"]
+        cluster, = config["clusters"]
+        user, = config["users"]
+        if (set(config) - {"apiVersion", "kind", "preferences", "current-context", "contexts", "clusters", "users", "extensions"}
+                or set(context) - {"name", "context"} or set(cluster) - {"name", "cluster"} or set(user) - {"name", "user"}
+                or set(context["context"]) - {"namespace", "cluster", "user", "extensions"}
+                or context["name"] != config["current-context"] or context["context"]["cluster"] != cluster["name"]
+                or context["context"]["user"] != user["name"]):
+            raise ValueError
+        cluster_data, user_data = cluster["cluster"], user["user"]
+        if isinstance(cluster_data, dict) and isinstance(user_data, dict):
+            return cluster_data, user_data
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise ValueError("Managed kubeconfig must contain exactly one complete selected context.")
+
+
+def validate_managed_credential(credential: dict, api_server: str) -> tuple[dict, dict]:
+    if not isinstance(credential, dict) or credential.get("mode") not in ("token", "openshift", "kubeconfig"):
+        raise ValueError("Unknown managed Kubernetes credential mode.")
+    cluster, user = _selected_config(credential.get("kubeconfig"))
+    if not isinstance(cluster.get("server"), str) or cluster["server"].rstrip("/") != _validate_api(api_server):
+        raise ValueError("Selected kubeconfig does not target the configured API server.")
+    if {"exec", "auth-provider"}.intersection(user):
+        raise ValueError("Exec and auth-provider kubeconfig credentials are unsupported.")
+    if "certificate-authority" in cluster or {"client-certificate", "client-key", "tokenFile"}.intersection(user):
+        raise ValueError("Selected kubeconfig contains an unflattened external credential file.")
+    # The CLI accepts case-insensitive field names. Allow only the canonical fields
+    # that cannot cause a trusted subprocess to open an external credential or exec.
+    if (set(cluster) - {"server", "tls-server-name", "insecure-skip-tls-verify", "certificate-authority-data",
+                        "proxy-url", "disable-compression", "extensions"}
+            or set(user) - {"token", "client-certificate-data", "client-key-data", "username", "password",
+                            "as", "as-uid", "as-groups", "as-user-extra", "extensions"}):
+        raise ValueError("Selected kubeconfig contains an unsupported cluster or user field.")
+    if not (isinstance(user.get("token"), str) and user["token"]):
+        if credential["mode"] != "kubeconfig" or not all(isinstance(user.get(key), str) and user[key]
+                for key in ("client-certificate-data", "client-key-data")):
+            raise ValueError("Selected kubeconfig has no supported credentials.")
+    return cluster, user
+
+
+def _whoami(config: dict) -> str:
+    with sealed_kubeconfig(config) as (path, fds):
         try:
-            _private_write(candidate, json.dumps(config, sort_keys=True).encode())
-            try:
-                who = subprocess.run(["kubectl", "auth", "whoami", "--kubeconfig", str(candidate), "-o", "json"], check=True, capture_output=True, text=True, timeout=15)
-            except subprocess.CalledProcessError as error:
-                raise ValueError(f"kubectl auth whoami failed (exit {error.returncode}).") from error
-            data = json.loads(who.stdout)
-            username = data.get("status", {}).get("userInfo", {}).get("username")
-            if not isinstance(username, str) or not username:
-                # Older kubectl versions may emit a direct username/table.
-                username = who.stdout.strip()
-            if not username:
-                raise ValueError("Could not determine authenticated username")
-            _private_write(destination, json.dumps(config, sort_keys=True).encode())
-            return username
-        finally:
-            candidate.unlink(missing_ok=True)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        if isinstance(error, subprocess.CalledProcessError):
-            raise ValueError(f"kubectl config view failed while validating selected kubeconfig (exit {error.returncode}).") from error
-        if isinstance(error, json.JSONDecodeError):
-            raise ValueError("kubectl returned malformed kubeconfig JSON.") from error
-        raise ValueError(f"Could not validate selected kubeconfig: {_safe_exception(error)}") from error
+            result = subprocess.run(["kubectl", "auth", "whoami", "--kubeconfig", path, "-o", "json"],
+                                    check=True, capture_output=True, text=True, timeout=15, pass_fds=fds)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"kubectl auth whoami failed (exit {error.returncode}).") from None
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("kubectl could not check the selected Kubernetes identity.") from None
+    try:
+        username = _authenticated_username(json.loads(result.stdout).get("status", {}).get("userInfo", {}))
+    except (ValueError, AttributeError):
+        username = None
+    if username is None:
+        raise ValueError("Could not determine an authenticated Kubernetes username.")
+    return username
 
 
-def prepare_token_auth(state_directory: Path, credential_path: Path, api_server: str, ca_data: str | None, token: str, verify_x509_strict: bool = True) -> AuthCheck:
-    state, credential = _ensure_target_path(state_directory, credential_path)
+def prepare_token_auth(api_server: str, ca_data: str | None, token: str, verify_x509_strict: bool = True) -> AuthCheck:
     check = check_token(api_server, ca_data, token, verify_x509_strict=verify_x509_strict)
     if check.status != "valid":
         return check
-    try:
-        identity = decode_service_account_token(token)
-    except ValueError:
-        identity = None
-    write_token_kubeconfig(api_server, ca_data, credential, token)
-    _marker(state, "token", check.username or (identity.username if identity else "unknown"), identity)
-    return check
+    return AuthCheck(check.status, check.username, check.diagnostic, {
+        "mode": "token", "kubeconfig": token_kubeconfig(api_server, ca_data, token),
+    })
 
 
-def prepare_openshift_auth(state_directory: Path, credential_path: Path, api_server: str, ca_data: str | None, username: str, password: str, verify_x509_strict: bool = True) -> AuthCheck:
-    state, credential = _ensure_target_path(state_directory, credential_path)
-    _validate_api(api_server)
+def prepare_openshift_auth(api_server: str, ca_data: str | None, username: str, password: str, verify_x509_strict: bool = True) -> AuthCheck:
+    api_server = _validate_api(api_server)
     if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password or "\n" in password or "\r" in password:
         raise ValueError("OpenShift username and password are required.")
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(prefix=".openshift-login-", dir=state) as directory:
-        temporary = Path(directory)
-        candidate = temporary / "kubeconfig"
-        command = ["oc", "login", api_server, "--username", username, "--kubeconfig", str(candidate)]
-        if ca_data:
-            ca_file = temporary / "ca.crt"
-            try:
-                ca_file.write_bytes(base64.b64decode(ca_data, validate=True))
-            except ValueError:
-                raise ValueError("Invalid certificate authority data") from None
-            command += ["--certificate-authority", str(ca_file)]
-        try:
-            result = subprocess.run(command, input=password + "\n", capture_output=True, text=True, timeout=60)
+    try:
+        with temporary_login_directory() as temporary:
+            candidate = temporary / "kubeconfig"
+            command = ["oc", "login", api_server, "--username", username, "--kubeconfig", str(candidate)]
+            if ca_data:
+                ca_file = temporary / "ca.crt"
+                try:
+                    ca_file.write_bytes(base64.b64decode(ca_data, validate=True))
+                except ValueError:
+                    raise ValueError("Invalid certificate authority data") from None
+                command += ["--certificate-authority", str(ca_file)]
+            env = dict(os.environ, HOME=str(temporary), XDG_CACHE_HOME=str(temporary), KUBECONFIG=str(candidate))
+            result = subprocess.run(command, input=password + "\n", capture_output=True, text=True, timeout=60, env=env)
             if result.returncode:
                 return AuthCheck("invalid", None, "OpenShift login failed; check the username, password, and cluster access.")
-            config = _load_kubeconfig(candidate)
-            context = next(item["context"] for item in config["contexts"] if item["name"] == config["current-context"])
-            cluster = next(item["cluster"] for item in config["clusters"] if item["name"] == context["cluster"])
-            user = next(item["user"] for item in config["users"] if item["name"] == context["user"])
-            if cluster.get("server", "").rstrip("/") != api_server.rstrip("/") or not isinstance(user.get("token"), str) or not user["token"]:
+            cluster, user = _selected_config(_load_kubeconfig(candidate))
+            if cluster.get("server", "").rstrip("/") != api_server or not isinstance(user.get("token"), str) or not user["token"]:
                 raise ValueError("OpenShift login returned an invalid target credential.")
-            check = prepare_token_auth(state, credential, api_server, ca_data, user["token"], verify_x509_strict)
-            if check.status == "valid":
-                _marker(state, "openshift", check.username or username)
+            check = prepare_token_auth(api_server, ca_data, user["token"], verify_x509_strict)
+            if check.credential:
+                check.credential["mode"] = "openshift"
             return check
-        except (OSError, subprocess.SubprocessError, KeyError, StopIteration, TypeError):
-            return AuthCheck("unknown", None, "OpenShift login could not be completed.")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError):
+        return AuthCheck("unknown", None, "OpenShift login could not be completed.")
 
 
-def prepare_kubeconfig_auth(state_directory: Path, credential_path: Path, source: Path, api_server: str) -> AuthCheck:
-    state, credential = _ensure_target_path(state_directory, credential_path)
-    username = copy_kubeconfig(source, credential, api_server)
-    _marker(state, "kubeconfig", username)
-    return AuthCheck("valid", username)
+def prepare_kubeconfig_auth(source: Path, api_server: str) -> AuthCheck:
+    if not source.is_file():
+        raise ValueError("Selected kubeconfig does not exist.")
+    config = _load_kubeconfig(source, normalize=True)
+    credential = {"mode": "kubeconfig", "kubeconfig": config}
+    validate_managed_credential(credential, api_server)
+    return AuthCheck("valid", _whoami(config), credential=credential)
 
 
-def _validate_existing(credential: Path, api_server: str, ca_data: str | None, verify_x509_strict: bool = True) -> AuthCheck:
+def check_managed_auth(credential: dict, api_server: str, ca_data: str | None, verify_x509_strict: bool = True) -> AuthCheck:
     try:
-        config = _load_kubeconfig(credential)
-        current = config.get("current-context")
-        context = next(item["context"] for item in config.get("contexts", []) if item["name"] == current)
-        cluster = next(item["cluster"] for item in config.get("clusters", []) if item["name"] == context["cluster"])
-        if cluster.get("server", "").rstrip("/") != _validate_api(api_server):
-            return AuthCheck("invalid", None)
-        user = next(item["user"] for item in config.get("users", []) if item["name"] == context["user"])
-        if "token" in user:
-            check = check_token(api_server, ca_data, user["token"], verify_x509_strict=verify_x509_strict)
-            if check.status == "valid":
-                return check
-            return check
-        if "exec" in user or "auth-provider" in user:
-            return AuthCheck("invalid", None)
-        result = subprocess.run(["kubectl", "auth", "whoami", "--kubeconfig", str(credential), "-o", "json"], check=True, capture_output=True, text=True, timeout=15)
-        info = json.loads(result.stdout).get("status", {}).get("userInfo", {})
-        username = info.get("username")
-        if username:
-            return AuthCheck("valid", username)
-    except subprocess.CalledProcessError as error:
-        return AuthCheck("unknown", None, f"kubectl auth whoami failed while checking cached credentials (exit {error.returncode}).")
-    except (OSError, ValueError, KeyError, StopIteration, TypeError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        if isinstance(error, json.JSONDecodeError):
-            detail = "kubectl returned malformed identity JSON while checking cached credentials."
-        elif isinstance(error, OSError):
-            detail = f"Could not run kubectl to check cached credentials: {_safe_exception(error)}"
-        elif isinstance(error, ValueError) and str(error):
-            detail = str(error)
-        else:
-            detail = "Cached kubeconfig is malformed or does not contain a usable identity."
-        return AuthCheck("unknown", None, detail)
+        _, user = validate_managed_credential(credential, api_server)
+        if credential["mode"] != "kubeconfig":
+            return check_token(api_server, ca_data, user["token"], verify_x509_strict=verify_x509_strict)
+        return AuthCheck("valid", _whoami(credential["kubeconfig"]))
+    except ValueError as error:
+        return AuthCheck("invalid", None, str(error))
 
 
-def load_cached_auth(state_directory: Path, credential_path: Path, api_server: str, ca_data: str | None, verify_x509_strict: bool = True) -> AuthCheck:
-    state, credential = _ensure_target_path(state_directory, credential_path)
-    if not credential.is_file():
-        return AuthCheck("invalid", None)
-    result = _validate_existing(credential, api_server, ca_data, verify_x509_strict)
-    if result.status == "valid" and result.username:
+def load_legacy_credential(state: Path) -> dict | None:
+    """Read an old managed cache only. The caller removes it after vault persistence."""
+    source = state / "kubeconfig"
+    if source.is_symlink() or not source.is_file():
+        return None
+    try:
+        document = json.loads(source.read_text())
+        _, user = _selected_config(document)
         try:
-            marker = json.loads((state / "auth.json").read_text())
-            if marker.get("username") == result.username:
-                return result
-            if marker.get("mode") == "openshift":
-                _marker(state, "openshift", result.username)
-                return result
+            mode = json.loads((state / "auth.json").read_text()).get("mode")
         except (OSError, ValueError, AttributeError):
-            pass
-        mode = "token"
-        identity = None
-        try:
-            config = _load_kubeconfig(credential)
-            c = next(item["context"] for item in config.get("contexts", []) if item["name"] == config.get("current-context"))
-            u = next(item["user"] for item in config.get("users", []) if item["name"] == c["user"])
-            if "token" in u:
-                identity = decode_service_account_token(u["token"])
-            else: mode = "kubeconfig"
-        except (ValueError, KeyError, StopIteration, TypeError):
-            mode = "kubeconfig"
-        _marker(state, mode, result.username, identity)
-    return result
+            mode = None
+        if mode not in ("token", "openshift", "kubeconfig"):
+            mode = "token" if "token" in user else "kubeconfig"
+        return {"mode": mode, "kubeconfig": document}
+    except (OSError, ValueError):
+        return None
 
 
-def start_token_renewal(kubeconfig_path: Path, api_server: str, ca_data: str | None, stop_event: threading.Event | None = None, verify_x509_strict: bool = True) -> threading.Thread:
-    """Renew only the token in the supplied target-local kubeconfig."""
-    path = Path(kubeconfig_path)
-    stop = stop_event or threading.Event()
+def start_token_renewal(read_credential, replace_credential, api_server: str, ca_data: str | None, verify_x509_strict: bool = True) -> threading.Thread:
+    """Renew a managed service-account token without writing a kubeconfig file."""
     api = _validate_api(api_server)
 
     def worker() -> None:
-        while not stop.is_set():
+        while True:
             try:
-                config = _load_kubeconfig(path)
-                current = config.get("current-context")
-                context = next(item["context"] for item in config["contexts"] if item["name"] == current)
-                username = context["user"]
-                user_entry = next(item for item in config["users"] if item["name"] == username)
-                user = user_entry["user"]
+                previous, credential = read_credential()
+                if credential["mode"] != "token":
+                    return
+                _, user = validate_managed_credential(credential, api)
                 current_token = user["token"]
                 identity = decode_service_account_token(current_token)
-            except (OSError, ValueError, KeyError, StopIteration, TypeError):
-                return
-
-            # Re-read the latest file on every cycle, and sleep until 5 minutes
-            # before this token's own exp claim.
-            delay = max(0.0, identity.expires_at - time.time() - 300.0)
-            if stop.wait(delay):
-                return
-            try:
+                time.sleep(max(0.0, identity.expires_at - time.time() - 300.0))
+                latest, _ = read_credential()
+                if latest != previous:
+                    continue
                 payload = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {"expirationSeconds": 3600}}
                 url = f"{api}/api/v1/namespaces/{identity.namespace}/serviceaccounts/{identity.name}/token"
                 request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Authorization": "Bearer " + current_token, "Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(request, timeout=5.0, context=_ssl_context(ca_data, verify_x509_strict)) as response:
-                    response_data = json.loads(response.read())
-                replacement = response_data["status"]["token"]
-                replacement_identity = decode_service_account_token(replacement)
-                if (replacement_identity.namespace, replacement_identity.name) != (identity.namespace, identity.name):
+                with _open(request, timeout=5.0, context=_ssl_context(ca_data, verify_x509_strict)) as response:
+                    replacement = json.loads(response.read())["status"]["token"]
+                renewed = decode_service_account_token(replacement)
+                if renewed.username != identity.username or renewed.expires_at <= identity.expires_at:
                     return
-                # Refuse to overwrite a newer credential installed by another action.
-                latest = _load_kubeconfig(path)
-                latest_context = latest.get("current-context")
-                latest_ctx = next(item["context"] for item in latest["contexts"] if item["name"] == latest_context)
-                latest_user = next(item for item in latest["users"] if item["name"] == latest_ctx["user"])
-                if latest_user["user"].get("token") != current_token:
-                    continue
-                latest_user["user"]["token"] = replacement
-                _private_write(path, (json.dumps(latest, sort_keys=True) + "\n").encode())
-            except (OSError, urllib.error.URLError, ssl.SSLError, ValueError, KeyError, StopIteration, TypeError, json.JSONDecodeError):
+                user["token"] = replacement
+                replace_credential(previous, credential)
+            except (OSError, ValueError, KeyError, TypeError):
                 return
 
-    thread = threading.Thread(target=worker, name=f"kube-token-renewal-{path.name}", daemon=True)
+    thread = threading.Thread(target=worker, name="kube-token-renewal", daemon=True)
     thread.start()
     return thread

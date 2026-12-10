@@ -30,11 +30,10 @@ WORKDIR /app
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY config.py server.py ./
-COPY tekton_tools.py ./
-COPY kubernetes_auth.py ./kubernetes_auth.py
+COPY tekton_tools.py command.py ./
+COPY kubernetes_auth.py kube_credentials.py ./
 COPY tests ./tests
 
-ENV KUBECONFIG=/state/kubeconfig
 EXPOSE 8765
 ENTRYPOINT ["python", "/app/server.py"]
 COPY auth.py ./

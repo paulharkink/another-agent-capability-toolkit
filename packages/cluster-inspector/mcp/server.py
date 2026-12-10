@@ -6,13 +6,11 @@ import json
 import os
 import re
 import socket
-import ssl
 import subprocess
+import tempfile
 import sys
 import threading
 import time
-import urllib.request
-from urllib.parse import urlparse, quote
 from base64 import b64decode
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,10 +21,14 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from config import ClusterProfile, DatabaseProfile, TenantProfile, load_profile, materialize_kubeconfig, validate_selections
+from config import ClusterProfile, DatabaseProfile, TenantProfile, load_profile, validate_selections
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kubernetes_auth import resolve_runtime_kubeconfig, start_token_renewal, prepare_openshift_auth
+from command import register_command
+from kube_credentials import MANAGED_INPUT, VaultInputs, sealed_kubeconfig
+from kubernetes_auth import (
+    prepare_openshift_auth, resolve_runtime_kubeconfig, start_token_renewal, validate_managed_credential,
+)
 from tekton_tools import register_tekton_tools
 
 TARGET = os.environ.get("CLUSTER_INSPECTOR_TARGET", "unknown")
@@ -40,43 +42,81 @@ credential_errors: dict[str, str] = {}
 _refresh_lock = threading.Lock()
 VAULT_HANDOFF_PATH = Path("/run/aact/vault.json")
 
-def _vault_password() -> str | None:
-    try:
-        handoff = json.loads(VAULT_HANDOFF_PATH.read_text())
-        address = handoff["api_address"].rstrip("/")
-        parsed = urlparse(address)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-            return None
-        context = ssl.create_default_context(cadata=handoff["certificate"])
-        request = urllib.request.Request(address + "/v1/private-inputs/" + quote("password", safe=""), headers={"Authorization": "Bearer " + handoff["token"]})
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), NoRedirect())
-        with opener.open(request, timeout=10) as response:
-            value = json.loads(response.read(1024 * 1024)).get("value")
-        return value if isinstance(value, str) and value else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+_managed_vault: VaultInputs | None = None
 
-def _refresh_openshift(failed_config: bytes | None = None) -> bool:
-    if PROFILE is None:
+
+def _read_managed_credential() -> tuple[str, dict]:
+    if _managed_vault is None or PROFILE is None:
+        raise ValueError("Cluster Inspector has no managed Kubernetes credential.")
+    raw = _managed_vault.read(MANAGED_INPUT)
+    try:
+        credential = json.loads(raw)
+        validate_managed_credential(credential, PROFILE.api_server)
+        return raw, credential
+    except ValueError:
+        raise ValueError("Cluster Inspector received an invalid managed Kubernetes credential.") from None
+
+
+def _refresh_openshift(failed_config: str | None = None) -> bool:
+    if PROFILE is None or _managed_vault is None:
         return False
-    state = Path(os.environ.get("CLUSTER_INSPECTOR_STATE", "/state"))
-    credential = state / "kubeconfig"
     with _refresh_lock:
         try:
-            if json.loads((state / "auth.json").read_text()).get("mode") != "openshift":
-                return False
-            if failed_config is not None and credential.read_bytes() != failed_config:
+            previous, credential = _read_managed_credential()
+            if failed_config is not None and failed_config != previous:
                 return True
-            password = _vault_password()
-            if not password:
+            if credential["mode"] != "openshift":
                 return False
-            result = prepare_openshift_auth(state, credential, PROFILE.api_server, PROFILE.cluster.get("ca_data"), PROFILE.cluster.get("login_username", ""), password, PROFILE.cluster.get("verify_x509_strict", True))
-            return result.status == "valid"
+            result = prepare_openshift_auth(
+                PROFILE.api_server, PROFILE.cluster.get("ca_data"), PROFILE.cluster.get("login_username", ""),
+                _managed_vault.read("password"), PROFILE.cluster.get("verify_x509_strict", True),
+            )
+            if result.credential is None:
+                return False
+            if _managed_vault.replace_managed(previous, result.credential):
+                return True
+            latest, _ = _read_managed_credential()
+            return latest != previous
         except (OSError, ValueError, TypeError):
             return False
+
+
+@contextmanager
+def _kubernetes_invocation():
+    if _managed_vault is None:
+        yield {}, None
+        return
+    raw, credential = _read_managed_credential()
+    with sealed_kubeconfig(credential["kubeconfig"]) as (path, fds):
+        yield {"env": dict(os.environ, KUBECONFIG=path), "pass_fds": fds}, raw
+
+
+@contextmanager
+def kubernetes_subprocess_options(*, isolated: bool = False):
+    """Prepare child process options without sharing daemon access with the command wrapper."""
+    with _kubernetes_invocation() as (options, _):
+        if not isolated:
+            yield options
+            return
+        status = Path("/proc/self/status").read_text().splitlines()
+        if os.geteuid() != 0 or "NoNewPrivs:\t1" not in status:
+            raise ValueError("Kubernetes command execution requires an isolated runtime user.")
+        if _managed_vault is None:
+            config = os.environ.get("KUBECONFIG")
+            if not config or not os.statvfs(config).f_flag & os.ST_RDONLY:
+                raise ValueError("Kubernetes command execution requires a read-only kubeconfig mount.")
+        handoff = VAULT_HANDOFF_PATH.stat()
+        if handoff.st_uid != 0 or handoff.st_mode & 0o077:
+            raise ValueError("Kubernetes command execution requires a private AACT handoff.")
+        child = 65534
+        with tempfile.TemporaryDirectory(prefix="cluster-inspector-command-") as home:
+            os.chown(home, child, child)
+            inherited = options.get("env", os.environ)
+            env = {name: inherited[name] for name in ("PATH", "LANG", "LC_ALL", "KUBECONFIG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy") if name in inherited}
+            env["HOME"] = home
+            yield dict(options, env=env, user=child, group=child, extra_groups=[])
+
+
 def initialize_target(config_path: str | None, selections: str) -> tuple[ClusterProfile | None, set[str]]:
     profile = load_profile(Path(config_path)) if config_path else None
     chosen = validate_selections(profile, list(filter(None, selections.split(",")))) if profile else set()
@@ -88,10 +128,11 @@ PROFILE, SELECTED_CONNECTIONS = initialize_target(os.environ.get("CLUSTER_INSPEC
 mcp = FastMCP(
     "cluster-inspector",
     instructions=(
-        "Read-only Kubernetes inspection and configured read-only database queries for one "
-        "configured target. Kubernetes RBAC and database account permissions determine "
-        "access. Use list_connections then run_query for databases. Mutations, port-forwarding, "
-        "exec, attach, proxying, arbitrary commands, and database connection details are unavailable."
+        "Use a dedicated read-only Kubernetes tool whenever it can complete the task. "
+        "The run_command tool invokes native Kubernetes or OpenShift commands after user approval "
+        "for every invocation, including reads. Interactive terminal input is unimplemented. "
+        "Kubernetes RBAC and database account permissions determine access. Use list_connections "
+        "then run_query for configured read-only database queries."
     ),
 )
 
@@ -149,33 +190,20 @@ def _failure(stderr: str) -> ValueError:
 
 
 def _kubectl(arguments: list[str], timeout: int = REQUEST_TIMEOUT_SECONDS) -> str:
-    try:
-        failed_config = Path(os.environ.get("KUBECONFIG", "")).read_bytes()
-    except OSError:
-        failed_config = None
-    try:
-        result = subprocess.run(
-            ["kubectl", *arguments],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        raise ValueError("Kubernetes API request timed out.") from None
-    except OSError:
-        raise ValueError("kubectl is unavailable.") from None
-    if result.returncode:
+    for attempt in range(2):
+        try:
+            with _kubernetes_invocation() as (options, failed_config):
+                result = subprocess.run(["kubectl", *arguments], capture_output=True, check=False,
+                                        text=True, timeout=timeout, **options)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Kubernetes API request timed out.") from None
+        except OSError:
+            raise ValueError("kubectl is unavailable.") from None
+        if not result.returncode:
+            return result.stdout
         detail = result.stderr.lower()
-        if ("unauthorized" in detail or "provide credentials" in detail) and _refresh_openshift(failed_config):
-            try:
-                result = subprocess.run(["kubectl", *arguments], capture_output=True, check=False, text=True, timeout=timeout)
-            except (OSError, subprocess.TimeoutExpired):
-                raise ValueError("Kubernetes request failed after authentication renewal.") from None
-            if not result.returncode:
-                return result.stdout
-        raise _failure(result.stderr)
-    return result.stdout
+        if attempt or not (("unauthorized" in detail or "provide credentials" in detail) and _refresh_openshift(failed_config)):
+            raise _failure(result.stderr)
 
 
 def _kubectl_json(arguments: list[str], timeout: int = REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
@@ -407,12 +435,11 @@ def _database_transport(profile: DatabaseProfile) -> Iterator[tuple[str, int]]:
 @contextmanager
 def _port_forward(namespace: str, service: str, port: int) -> Iterator[tuple[str, int]]:
     local_port = _free_port()
-    try:
-        failed_config = Path(os.environ.get("KUBECONFIG", "")).read_bytes()
-    except OSError:
-        failed_config = None
     for attempt in range(2):
-        process = subprocess.Popen(["kubectl", "port-forward", "--address", "127.0.0.1", "--namespace", namespace, f"service/{service}", f"{local_port}:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        with _kubernetes_invocation() as (options, failed_config):
+            process = subprocess.Popen(["kubectl", "port-forward", "--address", "127.0.0.1", "--namespace",
+                                        namespace, f"service/{service}", f"{local_port}:{port}"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **options)
         try:
             deadline = time.monotonic() + CONNECT_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
@@ -629,31 +656,29 @@ def list_pods(namespace: str) -> dict[str, Any]:
         return _error(str(error))
 
 
-def prepare_server_auth(profile: ClusterProfile | None, state_directory: Path) -> Path:
+def prepare_server_auth(profile: ClusterProfile | None) -> None:
+    global _managed_vault
     api_server = profile.api_server if profile else os.environ.get("MCP_KUBERNETES_API_SERVER", "")
     if not api_server:
         raise ValueError("Cluster Inspector requires a target config or MCP_KUBERNETES_API_SERVER")
     runtime = resolve_runtime_kubeconfig(api_server)
     if runtime is not None:
         os.environ["KUBECONFIG"] = str(runtime)
-        return runtime
+        return
     if profile is None:
         raise ValueError("Config-free Cluster Inspector requires explicit MCP_KUBERNETES_AUTH_MODE")
-    state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state_directory, 0o700)
-    kubeconfig = materialize_kubeconfig(profile, state_directory, os.environ.get("CLUSTER_INSPECTOR_TOKEN"))
-    os.environ["KUBECONFIG"] = str(kubeconfig)
-    try:
-        auth = json.loads((state_directory / "auth.json").read_text())
-        if auth.get("mode") == "token":
-            start_token_renewal(kubeconfig, profile.api_server, profile.cluster.get("ca_data"), verify_x509_strict=profile.cluster.get("verify_x509_strict", True))
-    except (OSError, ValueError):
-        pass
-    return kubeconfig
+    _managed_vault = VaultInputs.wait_for_handoff(VAULT_HANDOFF_PATH)
+    _, credential = _read_managed_credential()
+    if credential["mode"] == "token":
+        start_token_renewal(_read_managed_credential, _managed_vault.replace_managed, profile.api_server,
+                            profile.cluster.get("ca_data"), profile.cluster.get("verify_x509_strict", True))
+
+
+register_command(mcp, kubernetes_subprocess_options, VAULT_HANDOFF_PATH, TARGET)
 
 
 if __name__ == "__main__":
-    prepare_server_auth(PROFILE, Path(os.environ.get("CLUSTER_INSPECTOR_STATE", "/state")))
+    prepare_server_auth(PROFILE)
     load_database_credentials()
     hosts = ["localhost", "127.0.0.1", *[item.strip() for item in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if item.strip()]]
     mcp.run(transport="http", host=os.environ.get("MCP_HTTP_BIND_HOST", "0.0.0.0"), port=int(os.environ.get("MCP_HTTP_PORT", "8765")), path="/mcp", stateless_http=True, host_origin_protection=True, allowed_hosts=hosts)

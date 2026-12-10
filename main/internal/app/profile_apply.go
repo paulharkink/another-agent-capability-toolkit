@@ -1278,7 +1278,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 				if choiceErr != nil {
 					return out, choiceErr
 				}
-				result, runErr := (&mcp.ActionRunner{Executor: s.Options.Runner, OnStderr: s.Options.OnStderr}).Run(ctx, cp, mcp.ActionRequest{Action: "prepare", Instance: pr, Inputs: activeInputValues(p.Inputs, values, activeGroups), StateDir: s.Store.AuthDir(mcpDefinitionKey(key, p, definition)), Interactive: false, ImageSource: imageSource, ReleaseImage: releaseImage})
+				result, runErr := s.runMCPAction(ctx, &mcp.ActionRunner{Executor: s.Options.Runner, OnStderr: s.Options.OnStderr}, cp, mcp.ActionRequest{Action: "prepare", Instance: pr, Inputs: activeInputValues(p.Inputs, values, activeGroups), StateDir: s.Store.AuthDir(mcpDefinitionKey(key, p, definition)), Interactive: false, ImageSource: imageSource, ReleaseImage: releaseImage})
 				if runErr != nil {
 					return out, runErr
 				}
@@ -1678,7 +1678,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 					if authenticateOnApply {
 						out.Step = "authenticate"
 						reportOperationStep(ctx, out.Step)
-						result, e := (&mcp.ActionRunner{Executor: s.Options.Runner, ContainerExecutor: s.containerActionExecutor(child), OnStderr: s.Options.OnStderr}).Run(ctx, cp, mcp.ActionRequest{Action: "authenticate", Instance: pr, Inputs: values, StateDir: s.Store.AuthDir(child), Interactive: q.Interactive})
+						result, e := s.runMCPAction(ctx, &mcp.ActionRunner{Executor: s.Options.Runner, ContainerExecutor: s.containerActionExecutor(child), OnStderr: s.Options.OnStderr}, cp, mcp.ActionRequest{Action: "authenticate", Instance: pr, Inputs: values, StateDir: s.Store.AuthDir(child), Interactive: q.Interactive})
 						if e != nil {
 							if containerAuthentication {
 								if saveErr := s.Store.SaveAnswers(key, previousAnswers); saveErr != nil {
@@ -2396,7 +2396,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 			if choiceErr != nil {
 				return out, choiceErr
 			}
-			result, err = (&mcp.ActionRunner{Executor: s.Options.Runner, ContainerExecutor: s.containerActionExecutor(child), OnStderr: s.Options.OnStderr}).Run(ctx, cp, mcp.ActionRequest{Action: action, Instance: pr, Inputs: values, StateDir: s.Store.AuthDir(child), Interactive: q.Interactive, ImageSource: imageSource, ReleaseImage: releaseImage})
+			result, err = s.runMCPAction(ctx, &mcp.ActionRunner{Executor: s.Options.Runner, ContainerExecutor: s.containerActionExecutor(child), OnStderr: s.Options.OnStderr}, cp, mcp.ActionRequest{Action: action, Instance: pr, Inputs: values, StateDir: s.Store.AuthDir(child), Interactive: q.Interactive, ImageSource: imageSource, ReleaseImage: releaseImage})
 			if err == nil {
 				out.LoginURL = result.LoginURL
 				if result.AuthRequired {
