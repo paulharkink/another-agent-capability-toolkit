@@ -34,8 +34,21 @@ func TestApprovalCommandRunsWithoutSharedLibraries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	architecture, err := exec.CommandContext(t.Context(), "docker", "info", "--format", "{{.Architecture}}").Output()
+	if err != nil {
+		t.Fatalf("Docker daemon unavailable: %v", err)
+	}
+	nativeArch := map[string]string{"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[strings.TrimSpace(string(architecture))]
+	if nativeArch == "" {
+		t.Skipf("unsupported Docker architecture %q", architecture)
+	}
 	for _, arch := range []string{"amd64", "arm64"} {
 		t.Run(arch, func(t *testing.T) {
+			// Run the executable on the Docker engine's native architecture.
+			// Archive tests check the static binaries for both architectures.
+			if arch != nativeArch {
+				t.Skipf("Docker engine is %s", nativeArch)
+			}
 			work := t.TempDir()
 			binary := filepath.Join(work, "approval")
 			build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-o", binary, "./main/cmd/approval")
