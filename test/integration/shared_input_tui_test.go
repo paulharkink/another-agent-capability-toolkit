@@ -111,7 +111,7 @@ func TestTUIShowsSharedInstanceAndItsTargetsInHierarchy(t *testing.T) {
 	if err := svc.CreateSharedInstance(context.Background(), "company-guidance"); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"wsl", "windows"} {
+	for _, target := range []string{"wsl", "win-peer"} {
 		ref := config.InstanceRef{PackID: pack.ID, CapabilityID: "company-guidance", Name: target}
 		if err := svc.CreateInstance(context.Background(), ref); err != nil {
 			t.Fatal(err)
@@ -125,7 +125,7 @@ func TestTUIShowsSharedInstanceAndItsTargetsInHierarchy(t *testing.T) {
 	model, _ = model.Update(cmd())
 	model, _ = model.Update(tea.WindowSizeMsg{Width: 140, Height: 45})
 	view := ansi.Strip(model.View().Content)
-	if strings.Contains(view, "wsl") || strings.Contains(view, "windows") || !strings.Contains(view, "Instance") {
+	if strings.Contains(view, "wsl") || strings.Contains(view, "win-peer") || !strings.Contains(view, "Instance") {
 		t.Fatalf("L2 should list the shared instance, not its targets:\n%s", view)
 	}
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -135,12 +135,12 @@ func TestTUIShowsSharedInstanceAndItsTargetsInHierarchy(t *testing.T) {
 	}
 	model, _ = model.Update(cmd())
 	view = ansi.Strip(model.View().Content)
-	if !strings.Contains(view, "wsl") || !strings.Contains(view, "windows") || !strings.Contains(view, "Instance settings") {
+	if !strings.Contains(view, "wsl") || !strings.Contains(view, "win-peer") || !strings.Contains(view, "Instance settings") {
 		t.Fatalf("instance workspace should show its settings and targets:\n%s", view)
 	}
 	for i := 0; i < 4; i++ {
 		view = ansi.Strip(model.View().Content)
-		if strings.Contains(view, "> Target: windows") {
+		if strings.Contains(view, "> Target: win-peer") {
 			break
 		}
 		model, cmd = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
@@ -150,7 +150,7 @@ func TestTUIShowsSharedInstanceAndItsTargetsInHierarchy(t *testing.T) {
 		}
 	}
 	view = ansi.Strip(model.View().Content)
-	if !strings.Contains(view, "windows-project") {
+	if !strings.Contains(view, "win-peer-project") {
 		t.Fatalf("selecting Windows did not show its own settings:\n%s", view)
 	}
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyRight})
@@ -164,7 +164,7 @@ func TestTUIShowsSharedInstanceAndItsTargetsInHierarchy(t *testing.T) {
 	for i := 0; i < 6 && cmd != nil; i++ {
 		model, cmd = model.Update(cmd())
 	}
-	key, err := store.ResolveInstanceKey(pack.ID, "company-guidance", "windows")
+	key, err := store.ResolveInstanceKey(pack.ID, "company-guidance", "win-peer")
 	if err != nil {
 		t.Fatal(err)
 	}

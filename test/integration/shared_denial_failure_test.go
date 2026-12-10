@@ -34,8 +34,13 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest = []byte(strings.Replace(string(manifest), "schema_version = 1", "schema_version = 2", 1))
-	manifest = []byte(strings.Replace(string(manifest), "[mcp]\n", "[mcp]\nvault_secret_env_inputs = { PASSWORD = \"password\" }\n", 1))
+	manifestText := strings.ReplaceAll(string(manifest), "\r\n", "\n")
+	if !strings.Contains(manifestText, "[mcp]\n") {
+		t.Fatal("fixture has no MCP section")
+	}
+	manifestText = strings.Replace(manifestText, "schema_version = 1", "schema_version = 2", 1)
+	manifestText = strings.Replace(manifestText, "[mcp]\n", "[mcp]\nvault_secret_env_inputs = { PASSWORD = \"password\" }\n", 1)
+	manifest = []byte(manifestText)
 	manifest = append(manifest, []byte("\n[[shared.inputs]]\nname = \"password\"\nlabel = \"Password\"\ntype = \"secret\"\nvault_path = \"clusters/${target}/password\"\n")...)
 	if err := os.WriteFile(path, manifest, 0600); err != nil {
 		t.Fatal(err)
@@ -69,7 +74,8 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.running, runtime.fail = true, true
-	model := tui.New(svc)
+	observed := &observedTUISaveService{Service: svc}
+	model := tui.New(observed)
 	cmd := model.Init()
 	model, _ = model.Update(cmd())
 	model, _ = model.Update(tea.WindowSizeMsg{Width: 140, Height: 45})
@@ -86,8 +92,11 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 		model, cmd = model.Update(cmd())
 	}
 	view := ansi.Strip(model.View().Content)
+	if observed.err == nil || !strings.Contains(observed.err.Error(), "synthetic policy update failure") {
+		t.Fatalf("save did not reach the injected policy failure: %v\n%s", observed.err, view)
+	}
 	if !strings.Contains(view, "Allow shared Password: [ ]") || !strings.Contains(view, "synthetic policy update failure") || strings.Contains(view, "Inputs saved successfully") {
-		t.Fatalf("denial draft was not retained:\n%s", view)
+		t.Fatalf("denial draft was not retained; save error: %v\n%s", observed.err, view)
 	}
 	bindings, err := store.VaultInputBindings(key)
 	if err != nil || !bindings["password"].SharedApproved {
@@ -102,6 +111,16 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 	if err != nil || bindings["password"].SharedApproved {
 		t.Fatalf("retry did not retain and save denied choice: %+v %v\n%s", bindings, err, ansi.Strip(model.View().Content))
 	}
+}
+
+type observedTUISaveService struct {
+	*app.Service
+	err error
+}
+
+func (s *observedTUISaveService) UISaveInputs(ctx context.Context, request viewmodel.SetupInstallRequest) error {
+	s.err = s.Service.UISaveInputs(ctx, request)
+	return s.err
 }
 
 type failSharedPolicyRuntime struct {
