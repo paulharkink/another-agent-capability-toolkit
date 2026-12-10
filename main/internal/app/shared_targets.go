@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -158,7 +159,10 @@ func (s *Service) sharedTargetConfigMount(key state.Key, targets []mcp.SharedTar
 		return mcp.Mount{}, err
 	}
 	directory := filepath.Join(s.Store.KeyDir(key), "runtime-config")
-	if err := state.WriteAtomic(filepath.Join(directory, "targets.json"), data, 0444); err != nil {
+	// The host must be able to replace this file on Windows, where mode 0444
+	// sets the read-only attribute and prevents atomic replacement. The parent
+	// directory is private, and the container receives a read-only mount.
+	if err := writeSharedTargetConfig(filepath.Join(directory, "targets.json"), data); err != nil {
 		return mcp.Mount{}, err
 	}
 	return mcp.Mount{Source: directory, Destination: "/run/aact-config", ReadOnly: true}, nil
@@ -189,5 +193,16 @@ func (s *Service) updateSharedTargetConfigReferences(key state.Key, targets []mc
 	if err != nil {
 		return err
 	}
-	return state.WriteAtomic(path, data, 0444)
+	return writeSharedTargetConfig(path, data)
+}
+
+func writeSharedTargetConfig(path string, data []byte) error {
+	// An existing file from an earlier version may still carry Windows'
+	// read-only attribute; clear it before replacing that file atomically.
+	if runtime.GOOS == "windows" {
+		if err := os.Chmod(path, 0644); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return state.WriteAtomic(path, data, 0644)
 }

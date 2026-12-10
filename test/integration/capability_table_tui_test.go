@@ -18,6 +18,13 @@ import (
 
 func TestV2TableActionsAppearInWorkspace(t *testing.T) {
 	root := t.TempDir()
+	// Keep this independently isolated path short enough to be displayed without
+	// wrapping in the workspace's destination list on CI machines.
+	agentHome, err := os.MkdirTemp("/tmp", "aact-table-agent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(agentHome) })
 	repo := filepath.Join("..", "..")
 	exe := filepath.Join(root, "aact")
 	build := exec.Command("go", "build", "-o", exe, "./main/cmd/aact")
@@ -25,7 +32,7 @@ func TestV2TableActionsAppearInWorkspace(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v: %s", err, out)
 	}
-	for _, dir := range []string{"example", "state", "agent"} {
+	for _, dir := range []string{"example", "state"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +98,7 @@ actions = ["scan", "save"]
 			t.Fatal(err)
 		}
 	}
-	args := []string{"--config", filepath.Join(root, "aact.toml"), "--state-dir", filepath.Join(root, "state"), "--agent", "generic", "--agent-home", "generic=" + filepath.Join(root, "agent")}
+	args := []string{"--config", filepath.Join(root, "aact.toml"), "--state-dir", filepath.Join(root, "state"), "--agent", "generic", "--agent-home", "generic=" + agentHome}
 	t.Cleanup(func() {
 		stop := exec.Command(exe, "daemon", "stop")
 		stop.Env = append(os.Environ(), "AACT_STATE_DIR="+filepath.Join(root, "state"), "AACT_VAULT_PASSWORD=fixture")
@@ -119,7 +126,9 @@ actions = ["scan", "save"]
 	})
 	var output bytes.Buffer
 	var mu sync.Mutex
+	readerDone := make(chan struct{})
 	go func(terminal *os.File) {
+		defer close(readerDone)
 		buffer := make([]byte, 8192)
 		for {
 			n, e := terminal.Read(buffer)
@@ -153,8 +162,9 @@ actions = ["scan", "save"]
 	if !wait("Scan repositories") {
 		t.Fatal("the declared Scan repositories action did not appear in the instance workspace")
 	}
-	if !wait(filepath.Join("agent", ".agents", "skills")) {
-		t.Fatal("the workspace did not use the explicitly isolated agent home")
+	if !wait(filepath.Join(agentHome, ".agents", "skills")) {
+		mu.Lock()
+		t.Fatalf("the workspace did not use the explicitly isolated agent home: %q", output.String())
 	}
 	if _, err := io.WriteString(terminal, "\x1b[C\r"); err != nil {
 		t.Fatal(err)
@@ -218,7 +228,7 @@ actions = ["scan", "save"]
 	if _, err := io.WriteString(terminal, "\x13"); err != nil {
 		t.Fatal(err)
 	}
-	skillPath := filepath.Join(root, "agent", ".agents", "skills", "example", "SKILL.md")
+	skillPath := filepath.Join(agentHome, ".agents", "skills", "example", "SKILL.md")
 	deadline = time.Now().Add(8 * time.Second)
 	var skill []byte
 	for time.Now().Before(deadline) {
@@ -305,6 +315,7 @@ actions = ["scan", "save"]
 	terminal.Close()
 	cmd.Process.Kill()
 	cmd.Wait()
+	<-readerDone
 	mu.Lock()
 	output.Reset()
 	mu.Unlock()
@@ -340,14 +351,18 @@ actions = ["scan", "save"]
 	if _, err := io.WriteString(terminal, "\x1b[C"+strings.Repeat("\x1b[B", 10)+"\x1b[A\r"); err != nil {
 		t.Fatal(err)
 	}
-	if !wait("Windows \\| only") {
-		t.Fatal("saved note was not restored after restarting and rescanning")
+	if !wait("Edit team/example") {
+		t.Fatal("the repository did not reappear after restarting and rescanning")
+	}
+	scans, err = os.ReadFile(filepath.Join(root, "example", "scan-count"))
+	if err != nil || string(scans) != "scan\nscan\nscan\nscan\n" {
+		t.Fatalf("scan after restart did not run: %q, %v", scans, err)
 	}
 	if _, err := io.WriteString(terminal, "\x1b[B\x1b[B\r"); err != nil {
 		t.Fatal(err)
 	}
-	if !wait("Hide: [x]") {
-		t.Fatal("saved Hide setting was not restored after restarting and rescanning")
+	if !wait("Edit team/example (1/2)") || !wait("Windows | only") || !wait("Hide: [x]") {
+		t.Fatal("saved note and Hide setting were not restored after restarting and rescanning")
 	}
 	for i := 0; i < 3; i++ {
 		if _, err := io.WriteString(terminal, "\x1b"); err != nil {

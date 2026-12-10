@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -169,6 +170,16 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 	if reader.Source == "" || !reader.ReadOnly || configMount.Source == "" || !configMount.ReadOnly {
 		t.Fatalf("missing read-only mounts: %+v", spec.Mounts)
 	}
+	if goruntime.GOOS != "windows" {
+		info, err := os.Stat(configMount.Source)
+		if err != nil || info.Mode().Perm()&0077 != 0 {
+			t.Fatalf("target configuration directory is not private: %v %v", info, err)
+		}
+		info, err = os.Stat(filepath.Join(configMount.Source, "targets.json"))
+		if err != nil || info.Mode().Perm()&0200 == 0 || info.Mode().Perm()&0022 != 0 {
+			t.Fatalf("target configuration must be owner-writable only: %v %v", info, err)
+		}
+	}
 	skill, err := os.ReadFile(filepath.Join(reader.Source, "SKILL.md"))
 	if err != nil || !strings.Contains(string(skill), "team/project") || !strings.Contains(string(skill), "fixture note") {
 		t.Fatalf("saved map missing: %q %v", skill, err)
@@ -237,6 +248,12 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 	skill, err = os.ReadFile(filepath.Join(reader.Source, "SKILL.md"))
 	if err != nil || !strings.Contains(string(skill), "updated note") {
 		t.Fatalf("running reader did not see saved update: %v", err)
+	}
+	if goruntime.GOOS == "windows" {
+		// Reproduce a file created by the previous 0444 implementation.
+		if err := os.Chmod(filepath.Join(configMount.Source, "targets.json"), 0444); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ref.Name = "windows"
 	if _, err := svc.RunInstanceMCP(ctx, "start", app.InstanceRequest{Ref: ref}, "polyrepo"); err != nil {
