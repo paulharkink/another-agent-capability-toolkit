@@ -26,6 +26,8 @@ type Instance struct {
 	Raw              map[string]any    `json:"raw"`
 	InputPolicy      map[string]string `json:"input_policy,omitempty"`
 	ExpressionSource map[string]any    `json:"-"`
+
+	vaultInputMappings map[string]vaultInputMapping
 }
 
 // Profile is retained for source compatibility; selected capability settings
@@ -109,6 +111,10 @@ func LoadInstance(pack Pack, capabilityID, name string) (Instance, error) {
 	if err := toml.Unmarshal(data, &raw); err != nil {
 		return Instance{}, fmt.Errorf("instance %s: %w", path, err)
 	}
+	mappings, err := parseVaultInputMappings(raw, path, pkg, name)
+	if err != nil {
+		return Instance{}, err
+	}
 	expressionSource := cloneMap(raw)
 	evaluated, err := expressions.EvaluateTreeDeferringRoot(raw, expressions.DocumentEnvironment(raw), path, "inputs")
 	if err != nil {
@@ -132,7 +138,7 @@ func LoadInstance(pack Pack, capabilityID, name string) (Instance, error) {
 	if err != nil {
 		return Instance{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return Instance{Ref: InstanceRef{PackID: pack.ID, CapabilityID: capabilityID, Name: name}, Path: path, Raw: raw, InputPolicy: policy, ExpressionSource: expressionSource}, nil
+	return Instance{Ref: InstanceRef{PackID: pack.ID, CapabilityID: capabilityID, Name: name}, Path: path, Raw: raw, InputPolicy: policy, ExpressionSource: expressionSource, vaultInputMappings: mappings}, nil
 }
 
 func LoadProfile(pack Pack, capabilityID, name string) (Profile, error) {

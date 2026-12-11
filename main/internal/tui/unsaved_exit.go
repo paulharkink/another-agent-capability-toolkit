@@ -22,7 +22,7 @@ var unsavedExitChoices = []string{"Apply changes", "Discard changes", "Keep edit
 
 func (m *Model) newUnsavedExit(reason string) *unsavedExitState {
 	state := &unsavedExitState{reason: reason, selected: 2}
-	state.saveInputsOnly = m.workspace != nil && m.workspace.Active && m.workspace.SectionID == sectionInputsID && m.pendingSetup != nil
+	state.saveInputsOnly = m.workspace != nil && m.workspace.Active && m.pendingSetup != nil && (m.workspace.SectionID == sectionInputsID || m.workspace.TableDirty)
 	return state
 }
 
@@ -61,6 +61,8 @@ func (m *Model) exitPopupView() tea.View {
 		} else {
 			summary = "Changed: Agent registrations"
 		}
+	} else if m.workspace != nil && m.workspace.TableDirty {
+		summary = "Changed: table"
 	} else if m.form != nil {
 		if labels, remaining := m.form.ChangedFieldSummary(3); len(labels) > 0 {
 			summary = "Changed: " + strings.Join(labels, ", ")
@@ -143,8 +145,22 @@ func (m *Model) chooseUnsavedExit(choice int) tea.Cmd {
 				m.output = "Could not save inputs: " + err.Error()
 				return nil
 			}
+			if m.workspace != nil && m.workspace.TableDirty && m.workspace.TableSectionID != "" {
+				workspaceID := strings.SplitN(m.workspace.TableSectionID, "\x00", 2)[0]
+				m.form.SelectSectionID(workspaceID)
+				m.workspace.SectionID = workspaceID
+			}
 			m.unsavedExitIntent = state
-			cmd := m.saveSetupInputs(m.form.Values())
+			actionID := ""
+			if m.workspace != nil && m.workspace.TableDirty {
+				actionID = m.manifestSaveAction(m.workspace.TableSectionID)
+			}
+			var cmd tea.Cmd
+			if actionID != "" {
+				cmd = m.saveSetupInputs(m.form.Values(), actionID)
+			} else {
+				cmd = m.saveSetupInputs(m.form.Values())
+			}
 			if cmd == nil {
 				m.unsavedExitIntent = nil
 			}
@@ -224,6 +240,9 @@ func (m *Model) discardFormAndContinue(reason string) tea.Cmd {
 func (m *Model) finishUnsavedExit(intent *unsavedExitState) tea.Cmd {
 	if intent == nil {
 		return nil
+	}
+	if intent.reason == "switch-target" && intent.discard != nil {
+		return intent.discard()
 	}
 	if m.workspace != nil {
 		m.workspace.Draft = nil

@@ -101,7 +101,8 @@ func TestClusterAuthenticationUsesSelectedSavedMethod(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		credential, found, err := secret.Get(key.ID(), vault.ClusterInspectorCredentialName)
+		fields, err := secret.EntryFields(vault.ClusterInspectorCredentialEntry(key.Target))
+		credential, found := fields[vault.ClusterInspectorCredentialField].(string)
 		if err != nil || !found {
 			t.Fatalf("managed cluster credential not stored in vault: %v", err)
 		}
@@ -110,7 +111,7 @@ func TestClusterAuthenticationUsesSelectedSavedMethod(t *testing.T) {
 			wantMode = "openshift"
 		}
 		var managed struct{ Mode string }
-		if err = json.Unmarshal(credential, &managed); err != nil || managed.Mode != wantMode {
+		if err = json.Unmarshal([]byte(credential), &managed); err != nil || managed.Mode != wantMode {
 			t.Fatalf("managed credential mode = %q, want %q (%v)", managed.Mode, wantMode, err)
 		}
 	}

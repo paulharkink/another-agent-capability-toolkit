@@ -37,12 +37,28 @@ build_image() {
 build_image -f packages/_shared/Dockerfile.test -t aact/shared:test packages/_shared
 docker run --rm -v "$root/packages/_shared:/port:ro" aact/shared:test
 builds=$(go run ./main/cmd/mcp-release-builds -root "$root" -version test)
-while IFS="$(printf '\t')" read -r package profile context release_image; do
-  [ -n "$package" ] || continue
-  build_image -f "$context/Dockerfile" -t "aact/$package-$profile:test-release" "$context"
-done <<EOF_BUILDS
+(
+  polyrepo_context=
+  cleanup_polyrepo_context() {
+    if [ -n "$polyrepo_context" ]; then
+      rm -rf "$polyrepo_context"
+    fi
+  }
+  trap cleanup_polyrepo_context EXIT HUP INT TERM
+  while IFS="$(printf '\t')" read -r package profile context release_image; do
+    [ -n "$package" ] || continue
+    if [ "$package" = polyrepo ]; then
+      polyrepo_context=$(mktemp -d "${TMPDIR:-/tmp}/aact-polyrepo-container.XXXXXX")
+      cp "$context/Dockerfile" "$polyrepo_context/Dockerfile"
+      cp LICENSE THIRD_PARTY_NOTICES.md "$polyrepo_context/"
+      scripts/build-polyrepo-binaries.sh "$polyrepo_context/bin" test
+      context=$polyrepo_context
+    fi
+    build_image -f "$context/Dockerfile" -t "aact/$package-$profile:test-release" "$context"
+  done <<EOF_BUILDS
 $(printf '%s\n' "$builds" | jq -r '.[] | [.package_id, .profile, .build_context, .release_image] | @tsv')
 EOF_BUILDS
+)
 for package in cluster-inspector grafana-inspector; do
   build_image -t "aact/$package:test-runtime" "packages/$package/mcp"
   build_image -f "packages/$package/mcp/Dockerfile.test" --build-arg "RUNTIME_IMAGE=aact/$package:test-runtime" -t "aact/$package:test" "packages/$package/mcp"

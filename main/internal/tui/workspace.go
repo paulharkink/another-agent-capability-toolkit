@@ -2,14 +2,14 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/app"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/forms"
@@ -79,20 +79,313 @@ func firstNonempty(values ...string) string {
 	return ""
 }
 
+type tableEditState struct {
+	parent    *forms.FormModel
+	sectionID string
+	row       map[string]any
+	tableID   string
+	rowKey    string
+	resultKey string
+}
+
+func (m *Model) manifestSectionMatches(workspaceID string, section catalog.Section) bool {
+	if len(section.Fields) == 0 {
+		return workspaceID == "manifest-section:"+section.ID
+	}
+	for _, workspace := range m.form.Sections() {
+		if workspace.ID == workspaceID {
+			for _, field := range section.Fields {
+				if slices.Contains(workspace.Fields, field) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (m *Model) manifestResultKey(workspaceID, actionID string) string {
+	for _, section := range m.pendingSetup.UI.Sections {
+		if m.manifestSectionMatches(workspaceID, section) && slices.Contains(section.Actions, actionID) {
+			return workspaceID + "\x00" + section.ID
+		}
+	}
+	return ""
+}
+
+func (m *Model) manifestResultTables(resultKey string) []catalog.UITable {
+	parts := strings.SplitN(resultKey, "\x00", 2)
+	if len(parts) != 2 || m.pendingSetup == nil || m.pendingSetup.UI == nil {
+		return nil
+	}
+	for _, section := range m.pendingSetup.UI.Sections {
+		if section.ID == parts[1] {
+			var tables []catalog.UITable
+			for _, table := range m.pendingSetup.UI.Tables {
+				if slices.Contains(section.Tables, table.ID) {
+					tables = append(tables, table)
+				}
+			}
+			return tables
+		}
+	}
+	return nil
+}
+
+func (m *Model) manifestSaveAction(resultKey string) string {
+	parts := strings.SplitN(resultKey, "\x00", 2)
+	if len(parts) != 2 || m.pendingSetup == nil || m.pendingSetup.UI == nil {
+		return ""
+	}
+	for _, section := range m.pendingSetup.UI.Sections {
+		if section.ID == parts[1] {
+			for _, id := range section.Actions {
+				for _, action := range m.pendingSetup.UI.Actions {
+					if action.ID == id && action.Type == "save" {
+						return id
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func manifestRowKey(table catalog.UITable, row map[string]any) (string, error) {
+	values := make([]any, 0, len(table.RowKey))
+	for _, field := range table.RowKey {
+		value, ok := row[field]
+		if !ok || value == nil {
+			return "", fmt.Errorf("table %s row lacks key %s", table.ID, field)
+		}
+		values = append(values, value)
+	}
+	key, err := json.Marshal(values)
+	return string(key), err
+}
+
+func mergeManifestTableEdits(tables []catalog.UITable, generated map[string]any, edits map[string]map[string]map[string]any) error {
+	for _, table := range tables {
+		seen := map[string]bool{}
+		rows := manifestTableRows(table, generated)
+		if rows == nil {
+			return fmt.Errorf("table %s source %q is not an array", table.ID, table.RowsFrom)
+		}
+		for _, value := range rows {
+			row, ok := value.(map[string]any)
+			if !ok {
+				return fmt.Errorf("table %s contains a non-object row", table.ID)
+			}
+			key, err := manifestRowKey(table, row)
+			if err != nil {
+				return err
+			}
+			if seen[key] {
+				return fmt.Errorf("table %s contains duplicate row key %s", table.ID, key)
+			}
+			seen[key] = true
+			for _, column := range table.Columns {
+				if column.Editable {
+					if value, exists := edits[table.ID][key][column.Field]; exists {
+						row[column.Field] = value
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func manifestTableRows(table catalog.UITable, generated map[string]any) []any {
+	var value any = generated
+	for _, part := range strings.Split(strings.TrimPrefix(table.RowsFrom, "generated."), ".") {
+		object, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		value = object[part]
+	}
+	rows, _ := value.([]any)
+	return rows
+}
+
+func manifestTableRowLabel(table catalog.UITable, row map[string]any) string {
+	var labels []string
+	for _, column := range table.Columns {
+		if !column.Editable {
+			switch value := row[column.Field].(type) {
+			case string, bool, float64, json.Number:
+				labels = append(labels, fmt.Sprint(value))
+			}
+		}
+	}
+	if len(labels) > 0 {
+		return strings.Join(labels, " · ")
+	}
+	return table.ID
+}
+
+func (m *Model) refreshManifestTableSection(sectionID string) {
+	if m.pendingSetup == nil || m.pendingSetup.UI == nil || m.form == nil {
+		return
+	}
+	actions := m.form.SectionActionsID(sectionID)
+	actions = slices.DeleteFunc(actions, func(action forms.FormAction) bool { return strings.HasPrefix(action.ID, "table-edit:") })
+	var lines []string
+	for _, section := range m.pendingSetup.UI.Sections {
+		if !m.manifestSectionMatches(sectionID, section) {
+			continue
+		}
+		resultKey := sectionID + "\x00" + section.ID
+		generated := m.workspace.GeneratedBySection[resultKey]
+		if generated == nil {
+			continue
+		}
+		tables := m.manifestResultTables(resultKey)
+		lines = append(lines, manifestTableLines(tables, generated)...)
+		for _, table := range tables {
+			for i, value := range manifestTableRows(table, generated) {
+				row, ok := value.(map[string]any)
+				if !ok {
+					continue
+				}
+				actions = append(actions, forms.FormAction{ID: fmt.Sprintf("table-edit:%s:%d", table.ID, i), Label: "Edit " + manifestTableRowLabel(table, row)})
+			}
+		}
+	}
+	m.form.SetSectionContentID(sectionID, lines)
+	m.form.SetSectionActionsID(sectionID, actions...)
+}
+
+func (m *Model) manifestActionInSection(sectionID string, action catalog.UIAction) bool {
+	if m.form == nil || m.pendingSetup == nil || m.pendingSetup.UI == nil {
+		return false
+	}
+	var workspaceFields []string
+	for _, section := range m.form.Sections() {
+		if section.ID == sectionID {
+			workspaceFields = section.Fields
+			break
+		}
+	}
+	for _, section := range m.pendingSetup.UI.Sections {
+		if !slices.Contains(section.Actions, action.ID) {
+			continue
+		}
+		if len(section.Fields) == 0 && sectionID == "manifest-section:"+section.ID {
+			return true
+		}
+		for _, field := range section.Fields {
+			if slices.Contains(workspaceFields, field) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *Model) openManifestTableRow(sectionID, actionID string) tea.Cmd {
+	for _, section := range m.pendingSetup.UI.Sections {
+		if !m.manifestSectionMatches(sectionID, section) {
+			continue
+		}
+		resultKey := sectionID + "\x00" + section.ID
+		for _, table := range m.manifestResultTables(resultKey) {
+			for i, value := range manifestTableRows(table, m.workspace.GeneratedBySection[resultKey]) {
+				if actionID != fmt.Sprintf("table-edit:%s:%d", table.ID, i) {
+					continue
+				}
+				row, ok := value.(map[string]any)
+				if !ok {
+					return nil
+				}
+				var inputs []catalog.Input
+				prefill := map[string]any{}
+				for _, column := range table.Columns {
+					if column.Editable {
+						inputs = append(inputs, catalog.Input{Name: column.Field, Label: column.Label, Type: column.Type})
+						if value, exists := row[column.Field]; exists {
+							prefill[column.Field] = value
+						}
+					}
+				}
+				key, err := manifestRowKey(table, row)
+				if err != nil {
+					m.output = err.Error()
+					return nil
+				}
+				m.tableEdit = &tableEditState{parent: m.form, sectionID: sectionID, row: row, tableID: table.ID, rowKey: key, resultKey: resultKey}
+				m.form = forms.NewForm(m.ctx, inputs, prefill)
+				m.form.SetTitle("Edit " + manifestTableRowLabel(table, row))
+				m.form.SetSubmitLabel("Done")
+				_, _, width, height, ok := m.setupOverlayBounds()
+				if ok {
+					m.form.Update(tea.WindowSizeMsg{Width: width, Height: height})
+				}
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func manifestTableLines(tables []catalog.UITable, generated map[string]any) []string {
+	var lines []string
+	for _, table := range tables {
+		rows := manifestTableRows(table, generated)
+		if rows == nil {
+			lines = append(lines, table.ID+": no rows")
+			continue
+		}
+		headings := make([]string, 0, len(table.Columns))
+		for _, column := range table.Columns {
+			headings = append(headings, column.Label)
+		}
+		lines = append(lines, strings.Join(headings, " | "))
+		for _, value := range rows {
+			row, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			fields := make([]string, 0, len(table.Columns))
+			for _, column := range table.Columns {
+				if v, exists := row[column.Field]; exists {
+					cell := fmt.Sprint(v)
+					cell = strings.ReplaceAll(cell, "|", "\\|")
+					cell = strings.ReplaceAll(cell, "\n", " ↵ ")
+					fields = append(fields, cell)
+				} else {
+					fields = append(fields, "")
+				}
+			}
+			lines = append(lines, strings.Join(fields, " | "))
+		}
+	}
+	return lines
+}
+
 const (
-	sectionInputsID      = "tool:inputs"
-	sectionOverviewID    = "tool:overview"
-	sectionAgentsID      = "tool:agent-access"
-	sectionEndpointID    = "tool:endpoint"
-	sectionRuntimeID     = "tool:runtime"
-	sectionLogsID        = "tool:logs"
-	sectionInformationID = "tool:information"
+	sectionInputsID           = "tool:inputs"
+	sectionSharedInputsID     = "tool:shared-inputs"
+	sectionOverviewID         = "tool:overview"
+	sectionAgentsID           = "tool:agent-access"
+	sectionEndpointID         = "tool:endpoint"
+	sectionRuntimeID          = "tool:runtime"
+	sectionLogsID             = "tool:logs"
+	sectionInformationID      = "tool:information"
+	sectionInstanceSettingsID = "instance:settings"
 )
+
+func isInputSection(id string) bool {
+	return id == sectionInputsID || id == sectionSharedInputsID || id == sectionInstanceSettingsID || strings.HasPrefix(id, "target:") || strings.HasPrefix(id, "manifest-section:")
+}
 
 // workspaceState is the cached editor context for one exact target. It keeps
 // the invoking layer and profile observation beside the target draft so later
 // route handling can restore Back without losing the parent selection.
 type workspaceState struct {
+	Managed              *viewmodel.ManagedCapabilityInstance
+	ManagedDrafts        map[string]map[string]any
 	InstanceRef          config.InstanceRef
 	Key                  state.Key
 	SelectedMCP          string
@@ -105,7 +398,6 @@ type workspaceState struct {
 	Active               bool
 	Existing             bool
 	Installed            bool
-	RegisteredMCPs       map[string]bool
 	AgentAccessStatus    map[string]agentAccessInstallStatus
 	AgentAccessObserved  bool
 	InputsSaved          bool
@@ -117,6 +409,12 @@ type workspaceState struct {
 	Instance             *viewmodel.Instance
 	InstanceSnapshot     *viewmodel.InstanceSnapshot
 	Draft                map[string]any
+	GeneratedBySection   map[string]map[string]any
+	SkillBySection       map[string]string
+	DirtyTableSections   map[string]bool
+	TableEdits           map[string]map[string]map[string]any
+	TableDirty           bool
+	TableSectionID       string
 }
 
 type agentAccessInstallStatus struct {
@@ -220,6 +518,71 @@ func (m *Model) refreshObservedWorkspaceFacts() {
 func (s *workspaceState) cacheDraft(draft map[string]any) { s.Draft = cloneSetupValues(draft) }
 func (s workspaceState) cachedDraft() map[string]any      { return cloneSetupValues(s.Draft) }
 
+func (m *Model) switchManagedTarget(name, section string) tea.Cmd {
+	previous := m.workspace
+	if previous == nil || previous.Managed == nil {
+		return nil
+	}
+	var target *viewmodel.CapabilityInstance
+	for i := range previous.Managed.Targets {
+		if previous.Managed.Targets[i].Ref.Name == name {
+			target = &previous.Managed.Targets[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil
+	}
+	drafts := previous.ManagedDrafts
+	if drafts == nil {
+		drafts = map[string]map[string]any{}
+	}
+	if m.form != nil {
+		instanceDraft, targetDraft := map[string]any{}, map[string]any{}
+		values := m.form.Values()
+		if m.pendingSetup != nil {
+			for _, input := range m.pendingSetup.Inputs {
+				names := []string{input.Definition.Name, m.pendingSetup.SharedApprovalFields[input.Definition.Name]}
+				for _, field := range names {
+					if field == "" || !m.form.HasUnsavedField(field) {
+						continue
+					}
+					if input.Definition.Scope == "instance" {
+						instanceDraft[field] = values[field]
+					} else {
+						targetDraft[field] = values[field]
+					}
+				}
+			}
+		}
+		if m.pendingSetupField != "" && m.form.HasUnsavedField(m.pendingSetupField) {
+			instanceDraft[m.pendingSetupField] = values[m.pendingSetupField]
+		}
+		if m.pendingSetupItemsField != "" && m.form.HasUnsavedField(m.pendingSetupItemsField) {
+			instanceDraft[m.pendingSetupItemsField] = values[m.pendingSetupItemsField]
+		}
+		drafts[""] = instanceDraft
+		drafts[previous.Key.Target] = targetDraft
+	}
+	cmd := m.openTargetWorkspace(viewmodel.SetupRequest{Ref: target.Ref}, "Overview")
+	m.form = nil
+	if m.workspace != nil {
+		m.workspace.Managed = previous.Managed
+		m.workspace.ManagedDrafts = drafts
+		m.workspace.Draft = cloneSetupValues(drafts[name])
+		if m.workspace.Draft == nil {
+			m.workspace.Draft = map[string]any{}
+		}
+		for field, value := range drafts[""] {
+			m.workspace.Draft[field] = value
+		}
+		m.workspace.SectionID = section
+		m.workspace.Section = "Target: " + name
+		m.workspace.InvokingView, m.workspace.InvokingSelection = previous.InvokingView, previous.InvokingSelection
+	}
+	return cmd
+}
+
 func workspaceInformationLines(preview viewmodel.SetupPreview, width int) []string {
 	inner := max(20, width)
 	name := preview.PackageName
@@ -242,7 +605,7 @@ func workspaceInformationLines(preview viewmodel.SetupPreview, width int) []stri
 		instancePath = preview.ProfilePath
 	}
 	if instancePath != "" {
-		lines = append(lines, "Instance: "+preview.Key.Target, "Pack instance TOML (read-only): "+instancePath)
+		lines = append(lines, "Target: "+preview.Key.Target, "Pack target TOML (read-only): "+instancePath)
 	} else if preview.TargetPath != "" {
 		lines = append(lines, "Environment: "+preview.Key.Environment+" · Target: "+preview.Key.Target, "Exact TOML: "+preview.TargetPath)
 	} else if preview.Key.Environment != "" && preview.Key.Target != "" && preview.Key.Target != "default" {
@@ -614,17 +977,38 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 	}
 	stored := preview
 	m.workspace.Preview = &stored
+	if m.workspace.TableEdits == nil && preview.TableEdits != nil {
+		data, err := json.Marshal(preview.TableEdits)
+		if err == nil {
+			_ = json.Unmarshal(data, &m.workspace.TableEdits)
+		}
+	}
 	m.workspace.AgentAccessStatus, m.workspace.AgentAccessObserved = m.targetAgentAccessStatus(preview.Key)
 	orphanRuntimes := m.workspaceOrphanRuntimes(preview)
 	sections := workspaceFormSections(preview, m.form.Definitions(), m.pendingSetupField)
+	if m.workspace.Managed != nil {
+		sections = managedWorkspaceSections(preview, m.form.Definitions(), m.pendingSetupField, *m.workspace.Managed)
+	}
+	if preview.UI != nil {
+		var standalone []forms.FormSection
+		for _, section := range preview.UI.Sections {
+			if len(section.Fields) == 0 && (len(section.Tables) > 0 || len(section.Actions) > 0) {
+				standalone = append(standalone, forms.FormSection{ID: "manifest-section:" + section.ID, Title: section.Title})
+			}
+		}
+		if len(sections) > 0 {
+			sections = append(sections[:1], append(standalone, sections[1:]...)...)
+		} else {
+			sections = standalone
+		}
+	}
 	inputsReadOnly := m.workspaceInputsReadOnly()
 	if inputsReadOnly {
 		found := false
 		for i := range sections {
-			if sections[i].ID == sectionInputsID {
+			if sections[i].ID == sectionInputsID || sections[i].ID == sectionSharedInputsID {
 				sections[i].Fields = nil
 				found = true
-				break
 			}
 		}
 		if !found {
@@ -635,6 +1019,42 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 		sections = append(sections, forms.FormSection{ID: sectionRuntimeID, Title: "Runtime"})
 	}
 	m.form.SetSections(sections...)
+	if preview.UI != nil && len(preview.UI.Actions) > 0 {
+		for _, workspaceSection := range sections {
+			var actions []forms.FormAction
+			for _, section := range preview.UI.Sections {
+				matches := len(section.Fields) == 0 && workspaceSection.ID == "manifest-section:"+section.ID
+				for _, field := range section.Fields {
+					if slices.Contains(workspaceSection.Fields, field) {
+						matches = true
+						break
+					}
+				}
+				if matches {
+					for _, id := range section.Actions {
+						for _, action := range preview.UI.Actions {
+							if action.ID == id {
+								actions = append(actions, forms.FormAction{ID: "manifest:" + action.ID, Label: action.Label})
+							}
+						}
+					}
+				}
+			}
+			if len(actions) == 0 {
+				continue
+			}
+			existing := m.form.SectionActionsID(workspaceSection.ID)
+			existing = slices.DeleteFunc(existing, func(action forms.FormAction) bool {
+				return strings.HasPrefix(action.ID, "manifest:") || strings.HasPrefix(action.ID, "table-edit:")
+			})
+			m.form.SetSectionActionsID(workspaceSection.ID, append(existing, actions...)...)
+			m.refreshManifestTableSection(workspaceSection.ID)
+		}
+	}
+	if m.workspace.Managed != nil {
+		m.form.SetSectionContentID("instance:create-target", []string{"Add a target to this instance."})
+		m.form.SetSectionActionsID("instance:create-target", forms.FormAction{ID: "create-target", Label: "Create target…"})
+	}
 	m.configureComponentActions()
 	m.form.SetSectionHeading("Workspace sections")
 	if m.workspace.Section == "" {
@@ -679,7 +1099,7 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 		inputLines = append(inputLines, "Needs attention: "+issue)
 	}
 	if m.workspace.SelectedMCP != "" && !inputsReadOnly {
-		inputLines = append(inputLines, "Editing inputs for MCP "+m.workspace.SelectedMCP+" · answers are saved at this capability instance.")
+		inputLines = append(inputLines, "Editing inputs for MCP "+m.workspace.SelectedMCP+" · answers are saved for this target.")
 	}
 	for _, section := range preview.Sections {
 		if inputsReadOnly {
@@ -764,6 +1184,32 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 			}
 			child := m.runtimeStatusForMCP(definition.Name)
 			runtimeLine := label + " · status: " + status + " · ownership: " + owner + " · endpoint: " + endpoint
+			instanceName := preview.Key.Target
+			targetNames := []string{preview.Key.Target}
+			if m.workspace.Managed != nil {
+				instanceName = m.workspace.Managed.Name
+				targetNames = nil
+				for _, target := range m.workspace.Managed.Targets {
+					if target.Ref.Name != "" {
+						targetNames = append(targetNames, target.Ref.Name)
+					}
+				}
+			} else if child != nil && child.Key.SharedInstance {
+				instanceName = preview.Key.Package
+				targetNames = nil
+				for _, target := range capabilityInstances(m.capabilityInstances[preview.Key.Package]) {
+					if target.Ref.Name != "" {
+						targetNames = append(targetNames, target.Ref.Name)
+					}
+				}
+			}
+			if instanceName != "" && len(targetNames) > 0 {
+				targetLabel := "target "
+				if len(targetNames) != 1 {
+					targetLabel = "targets "
+				}
+				runtimeLine = "Instance " + instanceName + " (" + targetLabel + strings.Join(targetNames, ", ") + ") · " + runtimeLine
+			}
 			if m.workspace.SelectedMCP == definition.Name {
 				runtimeLine = "> " + runtimeLine
 			}
@@ -979,9 +1425,9 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 		m.form.FocusSection()
 	}
 	m.form.SetSubmitLabel("Save")
-	m.form.SetSubmitHidden(m.workspace.Active && (m.form.SectionID() != sectionInputsID || inputsReadOnly))
-	m.form.SetCancelHidden(m.workspace.Active && (m.form.SectionID() != sectionInputsID || inputsReadOnly))
-	m.form.SetTabThroughControls(m.workspace.Active && m.form.SectionID() == sectionInputsID && !inputsReadOnly)
+	m.form.SetSubmitHidden(m.workspace.Active && (!isInputSection(m.form.SectionID()) || inputsReadOnly))
+	m.form.SetCancelHidden(m.workspace.Active && (!isInputSection(m.form.SectionID()) || inputsReadOnly))
+	m.form.SetTabThroughControls(m.workspace.Active && isInputSection(m.form.SectionID()) && !inputsReadOnly)
 	m.refreshAgentAccessActions()
 }
 
@@ -1068,92 +1514,8 @@ func (m *Model) runtimeStartDisabledReason(mcpName string, row InstanceRow) stri
 		reason = appendActionReason(reason, "Inputs need attention: "+strings.Join(preview.ValidationIssues, "; "))
 	case !m.workspace.InputsSaved:
 		reason = appendActionReason(reason, "Save valid inputs first")
-	case !m.workspace.Installed || !m.workspaceMCPRegistered(mcpName):
-		reason = appendActionReason(reason, "Install this capability for an agent first")
-	}
-	if reason == "" {
-		reason = m.mcpRegistrationAddressReason(mcpName)
 	}
 	return reason
-}
-
-func (m *Model) mcpRegistrationAddressReason(mcpName string) string {
-	if m.workspace == nil || m.workspace.Preview == nil || mcpName == "" {
-		return ""
-	}
-	var definition *catalog.MCP
-	for i := range m.workspace.Preview.MCPDefinitions {
-		if m.workspace.Preview.MCPDefinitions[i].Name == mcpName {
-			definition = &m.workspace.Preview.MCPDefinitions[i]
-			break
-		}
-	}
-	// Older definitions without declared host ports use the observed runtime
-	// endpoint. They cannot be compared to a pre-Start address.
-	if definition == nil || definition.HostPortInput == "" {
-		return ""
-	}
-	childKey, ok := m.workspace.Preview.MCPDefinitionKeys[mcpName]
-	if !ok {
-		return ""
-	}
-	registeredURLs := make([]string, 0, 1)
-	for _, installation := range m.inventory {
-		if installation.Key == childKey && installation.Component == "mcp" && !installation.ExternalRegistration && installation.URL != "" {
-			registeredURLs = append(registeredURLs, installation.URL)
-		}
-	}
-	if len(registeredURLs) == 0 {
-		return ""
-	}
-	values := make(map[string]any, len(m.workspace.Preview.Inputs))
-	for _, input := range m.workspace.Preview.Inputs {
-		if input.HasValue {
-			values[input.Definition.Name] = input.Value
-		} else if input.Value != nil {
-			values[input.Definition.Name] = input.Value
-		} else if input.Definition.Default != nil {
-			values[input.Definition.Name] = input.Definition.Default
-		}
-	}
-	desiredURL, err := app.ConfiguredMCPRegistrationURL(*definition, values)
-	if err != nil {
-		return "Cannot resolve the saved MCP address: " + err.Error()
-	}
-	for _, registeredURL := range registeredURLs {
-		if sameMCPRegistrationURL(registeredURL, desiredURL) {
-			return ""
-		}
-	}
-	return fmt.Sprintf("Agent MCP registration points to %s; saved inputs resolve to %s. Select Install to update this agent binding before Start.", registeredURLs[0], desiredURL)
-}
-
-func sameMCPRegistrationURL(left, right string) bool {
-	if left == right {
-		return true
-	}
-	a, errA := url.Parse(left)
-	b, errB := url.Parse(right)
-	if errA != nil || errB != nil || a.User != nil || b.User != nil {
-		return false
-	}
-	if !strings.EqualFold(a.Scheme, b.Scheme) || a.Port() != b.Port() || a.Path != b.Path || a.RawPath != b.RawPath || a.RawQuery != b.RawQuery || a.ForceQuery != b.ForceQuery || a.Fragment != b.Fragment {
-		return false
-	}
-	hostA, hostB := strings.ToLower(a.Hostname()), strings.ToLower(b.Hostname())
-	if hostA == hostB {
-		return true
-	}
-	return isLoopbackName(hostA) && isLoopbackName(hostB)
-}
-
-func isLoopbackName(host string) bool {
-	switch host {
-	case "localhost", "127.0.0.1":
-		return true
-	default:
-		return false
-	}
 }
 
 func (m *Model) runtimeAuthenticateDisabledReason(mcpName string, row InstanceRow, action string) string {
@@ -1278,9 +1640,59 @@ func (m *Model) refreshRuntimeActionAvailability() {
 	}
 }
 
+func managedWorkspaceSections(preview viewmodel.SetupPreview, defs []catalog.Input, destinationField string, instance viewmodel.ManagedCapabilityInstance) []forms.FormSection {
+	instanceFields, targetFields, sharedFields := []string{}, []string{}, []string{}
+	scopes, shared := map[string]string{}, map[string]bool{}
+	for _, input := range preview.Inputs {
+		scopes[input.Definition.Name] = input.Definition.Scope
+		if input.Definition.Shared {
+			shared[input.Definition.Name] = true
+			shared[preview.SharedApprovalFields[input.Definition.Name]] = true
+		}
+	}
+	for _, def := range defs {
+		if def.Name == preview.ItemFieldName || def.Name == destinationField || scopes[def.Name] == "instance" {
+			instanceFields = append(instanceFields, def.Name)
+			continue
+		}
+		if shared[def.Name] {
+			sharedFields = append(sharedFields, def.Name)
+		} else {
+			targetFields = append(targetFields, def.Name)
+		}
+	}
+	sections := []forms.FormSection{{ID: sectionInstanceSettingsID, Title: "Instance settings", Fields: instanceFields}}
+	for _, target := range instance.Targets {
+		section := forms.FormSection{ID: "target:" + target.Ref.Name, Title: "Target: " + target.Ref.Name}
+		if target.Ref.Name == preview.Key.Target {
+			section.Fields = targetFields
+		}
+		sections = append(sections, section)
+		if len(sharedFields) > 0 && target.Ref.Name == preview.Key.Target {
+			sections = append(sections, forms.FormSection{ID: "target:" + target.Ref.Name + ":shared", Title: "Shared inputs: " + target.Ref.Name, Fields: sharedFields})
+		}
+	}
+	if instance.Key.SharedInstance {
+		sections = append(sections, forms.FormSection{ID: "instance:create-target", Title: "Create target…"})
+	}
+	if preview.MCP {
+		sections = append(sections, forms.FormSection{ID: sectionRuntimeID, Title: "Run"}, forms.FormSection{ID: sectionLogsID, Title: "Logs"})
+	}
+	sections = append(sections, forms.FormSection{ID: sectionInformationID, Title: "Information"})
+	return sections
+}
+
 func workspaceFormSections(preview viewmodel.SetupPreview, defs []catalog.Input, destinationField string) []forms.FormSection {
 	known := make(map[string]bool, len(defs))
 	ordered := make([]string, 0, len(defs))
+	sharedNames := map[string]bool{}
+	for _, input := range preview.Inputs {
+		if input.Definition.Shared {
+			sharedNames[input.Definition.Name] = true
+			sharedNames[preview.SharedApprovalFields[input.Definition.Name]] = true
+		}
+	}
+	shared := []string{}
 	hasDestination := false
 	for _, def := range defs {
 		if def.Name == preview.ItemFieldName {
@@ -1291,11 +1703,18 @@ func workspaceFormSections(preview viewmodel.SetupPreview, defs []catalog.Input,
 			continue
 		}
 		known[def.Name] = true
-		ordered = append(ordered, def.Name)
+		if sharedNames[def.Name] {
+			shared = append(shared, def.Name)
+		} else {
+			ordered = append(ordered, def.Name)
+		}
 	}
 	sections := []forms.FormSection{}
 	if len(ordered) > 0 {
 		sections = append(sections, forms.FormSection{ID: sectionInputsID, Title: "Inputs", Fields: ordered})
+	}
+	if len(shared) > 0 {
+		sections = append(sections, forms.FormSection{ID: sectionSharedInputsID, Title: "Shared inputs", Fields: shared})
 	}
 	if preview.ItemFieldName != "" && len(preview.Items) > 1 {
 		sections = append(sections, forms.FormSection{ID: sectionComponentsID, Title: "Components", Fields: []string{preview.ItemFieldName}})

@@ -36,10 +36,19 @@ type PortMapping struct {
 	HostPort      int `json:"host_port"`
 	ContainerPort int `json:"container_port"`
 }
+type SharedTarget struct {
+	Name                string            `json:"name"`
+	Inputs              map[string]any    `json:"inputs"`
+	VaultNamespaceID    string            `json:"vault_namespace,omitempty"`
+	VaultSecretInputs   map[string]string `json:"vault_secret_inputs,omitempty"`
+	VaultSecretRevision string            `json:"vault_secret_revision,omitempty"`
+	VaultInputPaths     map[string]string `json:"vault_input_paths,omitempty"`
+}
 type RunSpec struct {
 	// ReplaceRunningID requests a transactional replacement of this exact
 	// locally owned running container during an AACT upgrade.
 	ReplaceRunningID  string                 `json:"-"`
+	SharedTargets     []SharedTarget         `json:"shared_targets,omitempty"`
 	BrowserController *BrowserControllerSpec `json:"browser_controller,omitempty"`
 	BrowserVaultKey   *state.Key             `json:"-"`
 	User              string                 `json:"user,omitempty"`
@@ -69,6 +78,8 @@ type RunSpec struct {
 	VaultHandoffEnabled           bool                    `json:"-"`
 	VaultHandoffRevoke            func() error            `json:"-"`
 	VaultSecretInputs             map[string]string       `json:"-"`
+	VaultEntryPaths               [][]string              `json:"vault_entry_paths,omitempty"`
+	VaultInputPaths               map[string]string       `json:"vault_input_paths,omitempty"`
 	VaultSecretRevision           string                  `json:"vault_secret_revision,omitempty"`
 	VaultNamespaceID              string                  `json:"vault_namespace,omitempty"`
 }
@@ -336,6 +347,9 @@ func labels(k state.Key, s RunSpec) map[string]string {
 	b, _ := json.Marshal(canonicalRunSpec(s))
 	h := sha256.Sum256(b)
 	result := map[string]string{"aact.managed": "1", "aact.key": k.ID(), "aact.source": k.Source, "aact.package": k.Package, "aact.environment": k.Environment, "aact.target": k.Target, "aact.url": specURL(s), "aact.configured_host_port": strconv.Itoa(s.HostPort), "aact.container_port": strconv.Itoa(s.ContainerPort), "aact.spec": hex.EncodeToString(h[:])}
+	if k.SharedInstance {
+		result["aact.shared_instance"] = "1"
+	}
 	if s.RegistrationName != "" {
 		result["aact.registration_name"] = s.RegistrationName
 	}
@@ -580,38 +594,25 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	}
 	handoffCommitted := false
 	issuedByRuntime := false
-	if len(s.VaultSecretInputs) > 0 || s.BrowserController != nil {
+	needsEntries := len(s.VaultEntryPaths) > 0 || len(s.VaultSecretInputs) > 0 || s.BrowserController != nil
+	scopedIssuer, hasScopedIssuer := r.VaultTokenIssuer.(vault.EntryContainerHandoffIssuer)
+	daemonOnly := !s.VaultHandoffEnabled && s.VaultHandoff == nil && hasScopedIssuer
+	if needsEntries || daemonOnly {
 		s.VaultHandoffEnabled = true
-	}
-	if !s.VaultHandoffEnabled && s.VaultHandoff == nil {
-		if _, ok := r.VaultTokenIssuer.(vault.ScopedContainerHandoffIssuer); ok {
-			s.VaultHandoffEnabled = true
-			s.VaultSecretInputs = map[string]string{"aact-daemon": vault.NoPrivateInputScope}
-			if s.VaultNamespaceID == "" {
-				s.VaultNamespaceID = k.ID()
-			}
-		}
-	}
-	if len(s.VaultSecretInputs) > 0 || s.BrowserController != nil {
 		if s.VaultHandoff != nil {
 			return Instance{}, errors.New("mapped private inputs require a scoped vault handoff")
 		}
-		scopedIssuer, ok := r.VaultTokenIssuer.(vault.ScopedContainerHandoffIssuer)
-		if !ok {
-			return Instance{}, errors.New("mapped private inputs require a scoped vault token issuer")
+		if !hasScopedIssuer {
+			return Instance{}, errors.New("mapped inputs require an entry-scoped vault token issuer")
 		}
 		namespace := s.VaultNamespaceID
 		if namespace == "" {
 			namespace = k.ID()
 		}
-		inputNames := make([]string, 0, len(s.VaultSecretInputs))
-		for _, inputName := range s.VaultSecretInputs {
-			inputNames = append(inputNames, inputName)
+		if needsEntries && len(s.VaultEntryPaths) == 0 && k.Package != "" && k.Target != "" {
+			s.VaultEntryPaths = [][]string{{k.Package, "target", k.Target}}
 		}
-		if len(inputNames) == 0 {
-			inputNames = append(inputNames, vault.BrowserOnlyPrivateInputScope)
-		}
-		handoff, revoke, err := scopedIssuer.IssueContainerHandoffForPrivateInputs(namespace, inputNames)
+		handoff, revoke, err := scopedIssuer.IssueContainerHandoffForEntries(namespace, s.VaultEntryPaths, s.VaultInputPaths)
 		if err != nil {
 			return Instance{}, fmt.Errorf("issue scoped vault token: %w", err)
 		}
@@ -1154,7 +1155,7 @@ func instance(d dockerInfo) Instance {
 		}
 	}
 	configuredPort, _ := strconv.Atoi(l["aact.configured_host_port"])
-	return Instance{Key: state.Key{Source: l["aact.source"], Package: l["aact.package"], Environment: l["aact.environment"], Target: l["aact.target"], MCP: l["aact.mcp"], MCPDefinition: mcpDefinition}, ID: d.ID, Name: strings.TrimPrefix(d.Name, "/"), RegistrationName: l["aact.registration_name"], Status: s, URL: endpoint, ConfiguredHostPort: configuredPort}
+	return Instance{Key: state.Key{Source: l["aact.source"], Package: l["aact.package"], Environment: l["aact.environment"], Target: l["aact.target"], MCP: l["aact.mcp"], MCPDefinition: mcpDefinition, SharedInstance: l["aact.shared_instance"] == "1"}, ID: d.ID, Name: strings.TrimPrefix(d.Name, "/"), RegistrationName: l["aact.registration_name"], Status: s, URL: endpoint, ConfiguredHostPort: configuredPort}
 }
 func (r *Runtime) observedContainer(ctx context.Context, k state.Key) (Instance, error) {
 	instances, err := r.List(ctx)
@@ -1179,6 +1180,22 @@ func (r *Runtime) observedContainer(ctx context.Context, k state.Key) (Instance,
 		return Instance{}, fmt.Errorf("refusing to control a container owned by %s", match.Ownership)
 	}
 	return *match, nil
+}
+
+// UpdateVaultAccess changes an observed local container's existing token policy.
+func (r *Runtime) UpdateVaultAccess(ctx context.Context, k state.Key, entries [][]string, inputs map[string]string) error {
+	observed, err := r.observedContainer(ctx, k)
+	if err != nil {
+		return err
+	}
+	if observed.Status != "running" {
+		return fmt.Errorf("cannot update Vault access for a non-running container")
+	}
+	updater, ok := r.VaultTokenIssuer.(vault.ContainerEntryAccessUpdater)
+	if !ok {
+		return errors.New("vault token issuer does not support live access updates")
+	}
+	return updater.UpdateContainerEntryAccess(observed.ID, entries, inputs)
 }
 
 // Exec sends an argv array to the exact running container currently observed as locally owned.

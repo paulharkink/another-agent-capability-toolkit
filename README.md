@@ -260,6 +260,34 @@ credential store is also not implemented; commands that need the vault may
 fall back to an interactive master-password prompt, and noninteractive use
 requires a configured password or a usable saved credential.
 
+Capability manifests may give a Vault-backed input a `vault_path` relative to
+the capability's private namespace. Secret inputs without an explicit path
+default to `target/<target>/<input-name>` beneath the capability namespace;
+instance secrets default to `instance/<instance>/<input-name>`. A shared
+instance uses the capability ID as its instance name.
+Non-secret inputs without an explicit path
+continue to use ordinary AACT configuration storage. The last path component
+is the KeePass field name; earlier components identify its entry. `${target}`
+is resolved for the configured target.
+
+For capabilities that distinguish instance and target settings, declare them
+under `[[instance.inputs]]` and `[[target.inputs]]` respectively. To request
+access to a shared entry for a target, use `[[target.shared.inputs]]`. For
+example:
+
+```toml
+[[target.shared.inputs]]
+name = "cluster_password"
+type = "secret"
+vault_path = "clusters/${target}/password"
+```
+
+For target `ota`, the requested field is `shared/clusters/ota/password`.
+Shared access is disabled until the user approves it; otherwise this input uses
+the corresponding private path. Inputs addressing fields in the same entry
+share one approval because Vault grants access to the whole entry. A change to
+the requested path requires approval again.
+
 AACT normally asks for the vault master password interactively. To supply it
 without a prompt, set either `AACT_VAULT_PASSWORD_FILE` to a readable file path
 or `AACT_VAULT_PASSWORD` to the password. Set only one. AACT removes one final

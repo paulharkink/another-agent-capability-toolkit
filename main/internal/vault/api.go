@@ -35,19 +35,19 @@ const daemonControlSecretName = "daemon-control-token"
 const daemonTLSKeySecretName = "daemon-tls-private-key"
 const daemonTLSCertSecretName = "daemon-tls-certificate"
 const daemonTLSKeyPairSecretName = "daemon-tls-key-pair"
-const privateInputEnvelopeSecretName = "aact-private-inputs-v1"
 
 // API exposes the vault to containers through per-instance bearer tokens.
 // Tokens and their container ownership are persisted only inside the encrypted
 // vault so they can be revoked after an AACT process restart.
 type API struct {
-	mu                 sync.RWMutex
-	store              *Store
-	tokens             map[string]string              // bearer token -> capability-instance ID
-	owners             map[string]string              // bearer token -> container ID
-	containerLabels    map[string]string              // bearer token -> trusted container display label
-	privateInputScopes map[string]map[string]struct{} // bearer token -> readable private input names
-	browserService     *browsercontroller.Service
+	mu              sync.RWMutex
+	store           *Store
+	tokens          map[string]string              // bearer token -> capability-instance ID
+	owners          map[string]string              // bearer token -> container ID
+	containerLabels map[string]string              // bearer token -> trusted container display label
+	entryScopes     map[string]map[string]struct{} // bearer token -> exact KeePass entries
+	entryInputs     map[string]map[string]string   // bearer token -> input name and resolved field path
+	browserService  *browsercontroller.Service
 }
 
 func (a *API) RevokeTokensForInstance(namespace string) error {
@@ -68,7 +68,8 @@ func (a *API) RevokeTokensForInstance(namespace string) error {
 		delete(a.tokens, token)
 		delete(a.owners, token)
 		delete(a.containerLabels, token)
-		delete(a.privateInputScopes, token)
+		delete(a.entryScopes, token)
+		delete(a.entryInputs, token)
 	}
 	return result
 }
@@ -123,7 +124,8 @@ func (a *API) RevokeTokensForContainer(namespace, containerID string) error {
 		delete(a.tokens, token)
 		delete(a.owners, token)
 		delete(a.containerLabels, token)
-		delete(a.privateInputScopes, token)
+		delete(a.entryScopes, token)
+		delete(a.entryInputs, token)
 	}
 	return result
 }
@@ -149,7 +151,8 @@ func (a *API) RevokeTokensByContainerID(containerID string) error {
 		delete(a.tokens, token)
 		delete(a.owners, token)
 		delete(a.containerLabels, token)
-		delete(a.privateInputScopes, token)
+		delete(a.entryScopes, token)
+		delete(a.entryInputs, token)
 	}
 	return result
 }
@@ -173,21 +176,18 @@ func (a *API) IssueToken(namespace string) (string, error) {
 	return token, nil
 }
 
-// IssuePrivateInputToken issues a read-only token that can retrieve only the
-// named values from AACT's private-input envelope in one instance namespace.
-func (a *API) IssuePrivateInputToken(namespace string, names []string) (string, error) {
+// IssueEntryToken grants read access to complete native KeePass entries.
+func (a *API) IssueEntryToken(namespace string, paths [][]string) (string, error) {
+	return a.IssueEntryTokenForInputs(namespace, paths, nil)
+}
+
+func (a *API) IssueEntryTokenForInputs(namespace string, paths [][]string, inputs map[string]string) (string, error) {
 	if err := validateInstanceNamespace(namespace); err != nil {
 		return "", err
 	}
-	if len(names) == 0 {
-		return "", errors.New("at least one private input name is required")
-	}
-	scope := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if name == "" || strings.ContainsAny(name, "/\\\r\n\x00") {
-			return "", errors.New("invalid private input name")
-		}
-		scope[name] = struct{}{}
+	scope, err := validateEntryScope(paths, inputs)
+	if err != nil {
+		return "", err
 	}
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -196,32 +196,89 @@ func (a *API) IssuePrivateInputToken(namespace string, names []string) (string, 
 	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.persistPrivateInputScopeLocked(token, namespace, scope); err != nil {
+	a.entryScopes[token] = scope
+	a.entryInputs[token] = cloneEntryInputs(inputs)
+	if err := a.persistTokenLocked(token, namespace, "", ""); err != nil {
+		delete(a.entryScopes, token)
+		delete(a.entryInputs, token)
 		return "", fmt.Errorf("persist scoped container vault policy: %w", err)
 	}
 	a.tokens[token] = namespace
-	a.privateInputScopes[token] = scope
 	return token, nil
 }
 
-func (a *API) persistTokenLocked(token, namespace, containerID, label string) error {
-	encoded, err := json.Marshal(struct {
-		Namespace          string   `json:"namespace"`
-		ContainerID        string   `json:"container_id,omitempty"`
-		DisplayLabel       string   `json:"display_label,omitempty"`
-		PrivateInputAccess []string `json:"private_input_access,omitempty"`
-	}{namespace, containerID, label, sortedPrivateInputNames(a.privateInputScopes[token])})
+func validateEntryScope(paths [][]string, inputs map[string]string) (map[string]struct{}, error) {
+	scope := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		if err := validateEntryPath(path); err != nil {
+			return nil, err
+		}
+		scope[strings.Join(path, "/")] = struct{}{}
+	}
+	for name, path := range inputs {
+		if name == "" || strings.ContainsAny(name, "/\\\r\n\x00") {
+			return nil, errors.New("invalid mapped input name")
+		}
+		parts := strings.Split(path, "/")
+		if len(parts) < 3 {
+			return nil, errors.New("invalid mapped input path")
+		}
+		if err := validateEntryPath(parts[:len(parts)-1]); err != nil {
+			return nil, err
+		}
+		if err := validateNativeField(parts[len(parts)-1]); err != nil {
+			return nil, err
+		}
+		if _, ok := scope[strings.Join(parts[:len(parts)-1], "/")]; !ok {
+			return nil, errors.New("mapped input entry is not granted")
+		}
+	}
+	return scope, nil
+}
+
+// UpdateContainerEntryAccess changes permissions of already-bound tokens.
+func (a *API) UpdateContainerEntryAccess(container string, paths [][]string, inputs map[string]string) error {
+	if container == "" || strings.Contains(container, "/") {
+		return errors.New("invalid container ID")
+	}
+	scope, err := validateEntryScope(paths, inputs)
 	if err != nil {
 		return err
 	}
-	return a.store.Put(tokenRegistryNamespace, token, encoded)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	matched := false
+	for token, owner := range a.owners {
+		if owner != container {
+			continue
+		}
+		if _, ok := a.entryScopes[token]; !ok {
+			continue
+		}
+		matched = true
+		oldScope, oldInputs := a.entryScopes[token], a.entryInputs[token]
+		a.entryScopes[token], a.entryInputs[token] = scope, cloneEntryInputs(inputs)
+		if err := a.persistTokenLocked(token, a.tokens[token], container, a.containerLabels[token]); err != nil {
+			a.entryScopes[token], a.entryInputs[token] = oldScope, oldInputs
+			return fmt.Errorf("update container vault permissions: %w", err)
+		}
+	}
+	if !matched {
+		return errors.New("container has no entry-scoped vault token")
+	}
+	return nil
 }
 
-func (a *API) persistPrivateInputScopeLocked(token, namespace string, scope map[string]struct{}) error {
+func (a *API) persistTokenLocked(token, namespace, containerID, label string) error {
+	_, entryScoped := a.entryScopes[token]
 	encoded, err := json.Marshal(struct {
-		Namespace          string   `json:"namespace"`
-		PrivateInputAccess []string `json:"private_input_access"`
-	}{namespace, sortedPrivateInputNames(scope)})
+		Namespace    string            `json:"namespace"`
+		ContainerID  string            `json:"container_id,omitempty"`
+		DisplayLabel string            `json:"display_label,omitempty"`
+		EntryAccess  []string          `json:"entry_access,omitempty"`
+		InputPaths   map[string]string `json:"input_paths,omitempty"`
+		EntryScoped  bool              `json:"entry_scoped,omitempty"`
+	}{namespace, containerID, label, sortedPrivateInputNames(a.entryScopes[token]), a.entryInputs[token], entryScoped})
 	if err != nil {
 		return err
 	}
@@ -252,7 +309,8 @@ func (a *API) RevokeToken(token string) error {
 	delete(a.tokens, token)
 	delete(a.owners, token)
 	delete(a.containerLabels, token)
-	delete(a.privateInputScopes, token)
+	delete(a.entryScopes, token)
+	delete(a.entryInputs, token)
 	return nil
 }
 
@@ -266,10 +324,13 @@ func (a *API) LoadTokens() error {
 	defer a.mu.Unlock()
 	for token, rawNamespace := range values {
 		var record struct {
-			Namespace          string   `json:"namespace"`
-			ContainerID        string   `json:"container_id"`
-			DisplayLabel       string   `json:"display_label"`
-			PrivateInputAccess []string `json:"private_input_access"`
+			Namespace          string            `json:"namespace"`
+			ContainerID        string            `json:"container_id"`
+			DisplayLabel       string            `json:"display_label"`
+			PrivateInputAccess json.RawMessage   `json:"private_input_access"`
+			EntryAccess        []string          `json:"entry_access"`
+			InputPaths         map[string]string `json:"input_paths"`
+			EntryScoped        bool              `json:"entry_scoped"`
 		}
 		namespace := string(rawNamespace)
 		if json.Unmarshal(rawNamespace, &record) == nil && record.Namespace != "" {
@@ -278,16 +339,31 @@ func (a *API) LoadTokens() error {
 		if err := validateInstanceNamespace(namespace); err != nil {
 			return fmt.Errorf("invalid persisted vault token namespace: %w", err)
 		}
-		a.tokens[token] = namespace
+		// Old name-scoped credentials have no safe entry policy. Revoke them
+		// instead of loading them as unrestricted namespace credentials.
 		if len(record.PrivateInputAccess) > 0 {
-			scope := make(map[string]struct{}, len(record.PrivateInputAccess))
-			for _, name := range record.PrivateInputAccess {
-				if name == "" || strings.ContainsAny(name, "/\\\r\n\x00") {
-					return fmt.Errorf("invalid persisted private input access name")
+			if err := a.store.Delete(tokenRegistryNamespace, token); err != nil {
+				return fmt.Errorf("invalidate old scoped vault token: %w", err)
+			}
+			delete(a.tokens, token)
+			delete(a.owners, token)
+			delete(a.containerLabels, token)
+			delete(a.entryScopes, token)
+			delete(a.entryInputs, token)
+			continue
+		}
+		a.tokens[token] = namespace
+
+		if record.EntryScoped || len(record.EntryAccess) > 0 {
+			scope := make(map[string]struct{}, len(record.EntryAccess))
+			for _, name := range record.EntryAccess {
+				if err := validateEntryPath(strings.Split(name, "/")); err != nil {
+					return fmt.Errorf("invalid persisted entry access")
 				}
 				scope[name] = struct{}{}
 			}
-			a.privateInputScopes[token] = scope
+			a.entryScopes[token] = scope
+			a.entryInputs[token] = cloneEntryInputs(record.InputPaths)
 		}
 		if record.ContainerID != "" {
 			a.owners[token] = record.ContainerID
@@ -304,10 +380,15 @@ func NewAPI(store *Store, tokens map[string]string) *API {
 	for token, namespace := range tokens {
 		copyTokens[token] = namespace
 	}
-	return &API{
-		store: store, tokens: copyTokens, owners: map[string]string{},
-		containerLabels: map[string]string{}, privateInputScopes: map[string]map[string]struct{}{},
+	return &API{store: store, tokens: copyTokens, owners: map[string]string{}, containerLabels: map[string]string{}, entryScopes: map[string]map[string]struct{}{}, entryInputs: map[string]map[string]string{}}
+}
+
+func cloneEntryInputs(inputs map[string]string) map[string]string {
+	result := make(map[string]string, len(inputs))
+	for name, path := range inputs {
+		result[name] = path
 	}
+	return result
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -329,12 +410,19 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.serveClusterInspectorCredential(w, r, namespace, token)
 		return
 	}
-	restricted, _, valid := a.tokenScope(token, namespace, "")
-	if !valid {
+	if strings.HasPrefix(r.URL.Path, "/v1/entries/") {
+		a.serveEntry(w, r, namespace, token)
+		return
+	}
+	a.mu.RLock()
+	bound, valid := a.tokens[token]
+	_, entryRestricted := a.entryScopes[token]
+	a.mu.RUnlock()
+	if !valid || bound != namespace {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if restricted && strings.HasPrefix(r.URL.Path, "/v1/secrets") {
+	if entryRestricted && strings.HasPrefix(r.URL.Path, "/v1/secrets") {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -412,6 +500,44 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *API) serveEntry(w http.ResponseWriter, r *http.Request, namespace, token string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/v1/entries/")
+	path := strings.Split(name, "/")
+	if err := validateEntryPath(path); err != nil {
+		http.Error(w, "invalid entry path", http.StatusBadRequest)
+		return
+	}
+	a.mu.RLock()
+	bound, valid := a.tokens[token]
+	scope := a.entryScopes[token]
+	_, allowed := scope[name]
+	a.mu.RUnlock()
+	if !valid || bound != namespace {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !allowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	fields, err := a.store.EntryFields(path)
+	if err != nil {
+		http.Error(w, "vault entry unavailable", http.StatusInternalServerError)
+		return
+	}
+	if fields == nil {
+		http.NotFound(w, r)
+		return
+	}
+	fields["Title"] = path[len(path)-1]
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, fields)
+}
+
 func (a *API) servePrivateInput(w http.ResponseWriter, r *http.Request, namespace, token string) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -419,64 +545,49 @@ func (a *API) servePrivateInput(w http.ResponseWriter, r *http.Request, namespac
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/v1/private-inputs/")
-	if name == BrowserOnlyPrivateInputScope {
-		http.NotFound(w, r)
-		return
-	}
 	if name == "" || strings.Contains(name, "/") {
 		http.Error(w, "invalid private input name", http.StatusBadRequest)
 		return
 	}
-	restricted, allowed, valid := a.tokenScope(token, namespace, name)
-	if !valid {
+	a.mu.RLock()
+	bound, valid := a.tokens[token]
+	scope := a.entryScopes[token]
+	entry := ""
+	field := name
+	if path, mapped := a.entryInputs[token][name]; mapped {
+		parts := strings.Split(path, "/")
+		if len(parts) >= 3 {
+			entry, field = strings.Join(parts[:len(parts)-1], "/"), parts[len(parts)-1]
+			if _, allowed := scope[entry]; !allowed {
+				entry = ""
+			}
+		}
+	} else if len(a.entryInputs[token]) == 0 && len(scope) == 1 {
+		for path := range scope {
+			entry = path
+		}
+	}
+	a.mu.RUnlock()
+	if !valid || bound != namespace {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !restricted || !allowed {
+	if entry == "" {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if name == ClusterInspectorCredentialName {
-		a.readClusterInspectorCredential(w, namespace)
-		return
-	}
-	encoded, found, err := a.store.Get(namespace, privateInputEnvelopeSecretName)
+	fields, err := a.store.EntryFields(strings.Split(entry, "/"))
 	if err != nil {
 		http.Error(w, "private input unavailable", http.StatusInternalServerError)
 		return
 	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	var record struct {
-		Version int            `json:"version"`
-		Values  map[string]any `json:"values"`
-	}
-	if err := json.Unmarshal(encoded, &record); err != nil || record.Version != 1 {
-		http.Error(w, "private input unavailable", http.StatusInternalServerError)
-		return
-	}
-	value, ok := record.Values[name].(string)
+	value, ok := fields[field].(string)
 	if !ok || value == "" {
 		http.NotFound(w, r)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{"value": value})
-}
-
-// tokenScope checks membership and scope together so a concurrent revocation
-// cannot turn a restricted token into an apparently unrestricted one.
-func (a *API) tokenScope(token, namespace, name string) (restricted, allowed, valid bool) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	bound, exists := a.tokens[token]
-	if !exists || bound != namespace {
-		return false, false, false
-	}
-	scope, restricted := a.privateInputScopes[token]
-	_, allowed = scope[name]
-	return restricted, allowed, true
 }
 
 func (a *API) authenticate(header string) (string, bool) {

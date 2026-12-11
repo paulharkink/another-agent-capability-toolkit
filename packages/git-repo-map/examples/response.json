@@ -1,7 +1,6 @@
 {
   "repositories": [
-    {"host": "code.example:2222", "name": "team/widget", "path": "/home/alex/projects/widget"},
-    {"host": "git.example", "name": "team/widget", "path": "/home/alex/projects/widget-main"},
-    {"host": "git.example", "name": "team/widget", "path": "/home/alex/worktrees/widget-review"}
+    {"host": "code.example:2222", "name": "team/widget", "paths": ["/home/alex/projects/widget"]},
+    {"host": "git.example", "name": "team/widget", "paths": ["/home/alex/projects/widget-main", "/home/alex/worktrees/widget-review"]}
   ]
 }

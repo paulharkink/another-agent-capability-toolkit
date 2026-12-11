@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -60,6 +61,14 @@ func EvaluateTree(value any, environment map[string]any, sourceFile string) (any
 // unavailable until a profile is resolved.
 func EvaluateTreeDeferringRoot(value any, environment map[string]any, sourceFile, deferredRoot string) (any, error) {
 	return walk(value, environment, sourceFile, map[string]bool{deferredRoot: true}, "")
+}
+
+func EvaluateTreeDeferringRoots(value any, environment map[string]any, sourceFile string, roots ...string) (any, error) {
+	deferred := make(map[string]bool, len(roots))
+	for _, root := range roots {
+		deferred[root] = true
+	}
+	return walk(value, environment, sourceFile, deferred, "")
 }
 
 // DocumentEnvironment exposes valid top-level document values as HCL variables.
@@ -311,6 +320,18 @@ func goToCty(value any) (cty.Value, error) {
 		}
 		return cty.ObjectVal(values), nil
 	default:
+		rv := reflect.ValueOf(value)
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+			values := make([]cty.Value, rv.Len())
+			for i := range values {
+				converted, err := goToCty(rv.Index(i).Interface())
+				if err != nil {
+					return cty.NilVal, err
+				}
+				values[i] = converted
+			}
+			return cty.TupleVal(values), nil
+		}
 		return cty.NilVal, fmt.Errorf("unsupported HCL value type %T", value)
 	}
 }

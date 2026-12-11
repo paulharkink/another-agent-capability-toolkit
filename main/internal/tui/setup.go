@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/forms"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
@@ -30,6 +31,32 @@ type setupInputSaveBackend interface {
 	UISaveInputs(context.Context, viewmodel.SetupInstallRequest) error
 }
 
+type setupGeneratorBackend interface {
+	UIScanCapabilityGenerator(context.Context, viewmodel.SetupInstallRequest) (map[string]any, error)
+}
+
+type setupGeneratorResultMsg struct {
+	key       state.Key
+	sectionID string
+	resultKey string
+	skill     string
+	generated map[string]any
+	err       error
+}
+
+type setupInstanceSaveBackend interface {
+	UISaveInstanceSettings(context.Context, viewmodel.SetupInstallRequest) (viewmodel.OperationResult, error)
+}
+
+type savedInstanceSettingsError struct{ cause error }
+
+func (e savedInstanceSettingsError) Error() string {
+	return "instance settings saved; agent access failed: " + e.cause.Error()
+}
+func (e savedInstanceSettingsError) Unwrap() error     { return e.cause }
+func (e savedInstanceSettingsError) InputsSaved() bool { return true }
+func (e savedInstanceSettingsError) ViewerURL() string { return "" }
+
 type savedInputsAttention interface {
 	error
 	InputsSaved() bool
@@ -43,6 +70,9 @@ type setupInputsSavedMsg struct {
 	uninstall        bool
 	err              error
 	inputsChanged    bool
+	savedFields      []string
+	tableSaved       bool
+	tableSectionID   string
 }
 
 type setupPreviewMsg struct {
@@ -85,8 +115,24 @@ func (m *Model) beginSetup(sourceID, packageID, environment, target string) tea.
 			return nil
 		}
 	}
-	m.output = "Select a Capability Pack capability before creating an instance."
+	m.output = "Select a Capability Pack capability before creating a target."
 	return nil
+}
+
+func (m *Model) openEmptySharedInstanceWorkspace(instance viewmodel.ManagedCapabilityInstance) tea.Cmd {
+	backend, ok := m.backend.(sharedInstancePreviewBackend)
+	if !ok {
+		m.output = "Shared instance settings are unavailable."
+		return nil
+	}
+	ref := config.InstanceRef{PackID: instance.Key.Source, CapabilityID: instance.Key.Package, Name: instance.Name}
+	m.workspace = &workspaceState{InstanceRef: ref, Key: instance.Key, Managed: &instance, Section: "Instance settings", SectionID: sectionInstanceSettingsID, InvokingView: m.view, InvokingSelection: m.workspaceInvokingSelection(), Active: true, Existing: true}
+	m.home.Modal = nil
+	m.busy, m.action = true, "load instance settings"
+	return func() tea.Msg {
+		preview, err := backend.PreviewSharedInstance(m.ctx, instance.Key.Package)
+		return setupPreviewMsg{preview: preview, err: err}
+	}
 }
 
 func (m *Model) openTargetWorkspace(request viewmodel.SetupRequest, selectedSection string) tea.Cmd {
@@ -177,24 +223,6 @@ func (m *Model) targetHasInstallRecord(key state.Key) bool {
 	return false
 }
 
-func (m *Model) targetRegisteredMCPs(key state.Key) map[string]bool {
-	registered := map[string]bool{}
-	for _, instance := range capabilityInstances(m.capabilityInstances[key.Package]) {
-		if capabilityInstanceKey(instance) != key {
-			continue
-		}
-		for _, component := range instance.Components {
-			if component.Kind != "mcp" || component.Status != "installed" || component.AgentID == "" {
-				continue
-			}
-			if component.Name != "" {
-				registered[component.Name] = true
-			}
-		}
-	}
-	return registered
-}
-
 func (m *Model) targetAgentAccessStatus(key state.Key) (map[string]agentAccessInstallStatus, bool) {
 	snapshot, observed := m.capabilityInstances[key.Package]
 	statuses := map[string]agentAccessInstallStatus{}
@@ -237,33 +265,6 @@ func capabilityInstanceKey(instance viewmodel.CapabilityInstance) state.Key {
 	return key
 }
 
-func (m *Model) targetHasMCPRegistration(key state.Key, mcp string) bool {
-	for _, instance := range capabilityInstances(m.capabilityInstances[key.Package]) {
-		if capabilityInstanceKey(instance) != key {
-			continue
-		}
-		for _, component := range instance.Components {
-			if component.Kind != "mcp" || component.Status != "installed" || component.AgentID == "" {
-				continue
-			}
-			if mcp == "" || component.Name == "" || component.Name == mcp {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (m *Model) workspaceMCPRegistered(mcp string) bool {
-	if m.workspace == nil {
-		return false
-	}
-	if m.workspace.RegisteredMCPs[mcp] {
-		return true
-	}
-	return m.targetHasMCPRegistration(m.workspace.Key, mcp)
-}
-
 const dirtyInputsAgentActionReason = "Save changed inputs before installing."
 
 const unsavedInputsAgentActionReason = "Save valid inputs before installing."
@@ -294,6 +295,9 @@ func (m *Model) agentAccessInputGuardReason() string {
 func (m *Model) hasUnsavedSetupInputs() bool {
 	if m.form == nil || m.workspace == nil || m.workspace.Preview == nil {
 		return false
+	}
+	if m.workspace.TableDirty {
+		return true
 	}
 	values := m.form.Values()
 	for _, input := range m.workspace.Preview.Inputs {
@@ -548,6 +552,7 @@ func (m *Model) openSetupForm(preview viewmodel.SetupPreview) {
 }
 
 func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, overrides map[string]any) {
+	preview.SharedApprovalFields = map[string]string{}
 	if len(preview.Items) == 1 && len(preview.SelectedItemIDs) == 0 && preview.DefaultSelection {
 		preview.SelectedItemIDs = []string{preview.Items[0].ID}
 	}
@@ -618,6 +623,35 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 		}
 		defs = append(defs, def)
 	}
+	usedNames := map[string]bool{}
+	for _, def := range fullDefs {
+		usedNames[def.Name] = true
+	}
+	linked := map[string][]string{}
+	for _, input := range preview.Inputs {
+		if !input.Definition.Shared {
+			continue
+		}
+		name := "__aact_share_" + input.Definition.Name
+		for usedNames[name] {
+			name = "_" + name
+		}
+		usedNames[name] = true
+		preview.SharedApprovalFields[input.Definition.Name] = name
+		label := input.Definition.Label
+		if label == "" {
+			label = input.Definition.Name
+		}
+		approval := catalog.Input{Name: name, Type: "boolean", Label: "Allow shared " + label, Hint: "Shared key: " + input.SharedPath}
+		fullDefs = append(fullDefs, approval)
+		defs = append(defs, approval)
+		values[name] = input.SharedApproved
+		entry := input.SharedPath
+		if n := strings.LastIndex(entry, "/"); n >= 0 {
+			entry = entry[:n]
+		}
+		linked[entry] = append(linked[entry], name)
+	}
 	choices := make([]catalog.Choice, 0, len(preview.Destinations))
 	selected := []string{}
 	requiresNamedDestination := preview.MCP
@@ -680,9 +714,19 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 			replayValues[name] = value
 		}
 	}
+	if m.pendingSetupItemsField != "" {
+		if _, ok := replayValues[m.pendingSetupItemsField]; ok {
+			m.pendingSetupItemsTouched = true
+		}
+	}
 	m.pendingSetup = &preview
 	m.pendingSetupField = destinationField
 	m.form = forms.NewFormWithPresentation(m.ctx, fullDefs, values, visibilityContext, hiddenInputs, hiddenChoices)
+	for _, names := range linked {
+		if len(names) > 1 {
+			m.form.LinkBooleanFields(names...)
+		}
+	}
 	if m.workspace != nil && m.workspace.Key == preview.Key {
 		m.form.SetBackNavigation(true)
 	}
@@ -757,8 +801,8 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 		}
 	}
 	m.form.SetSubmitLabel("Save")
-	m.form.SetSubmitHidden(m.workspace != nil && m.workspace.Active && (m.workspace.SectionID != sectionInputsID || m.workspaceInputsReadOnly()))
-	m.form.SetCancelHidden(m.workspace != nil && m.workspace.Active && (m.workspace.SectionID != sectionInputsID || m.workspaceInputsReadOnly()))
+	m.form.SetSubmitHidden(m.workspace != nil && m.workspace.Active && (!isInputSection(m.workspace.SectionID) || m.workspaceInputsReadOnly()))
+	m.form.SetCancelHidden(m.workspace != nil && m.workspace.Active && (!isInputSection(m.workspace.SectionID) || m.workspaceInputsReadOnly()))
 	_, _, width, height, ok := m.setupOverlayBounds()
 	if !ok {
 		width, height = m.width, m.height
@@ -767,7 +811,7 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 	m.refreshComponentAvailability()
 }
 
-func (m *Model) saveSetupInputs(values map[string]any) tea.Cmd {
+func (m *Model) saveSetupInputs(values map[string]any, selectedAction ...string) tea.Cmd {
 	backend, ok := m.backend.(setupInputSaveBackend)
 	if !ok || m.pendingSetup == nil || m.workspace == nil {
 		m.output = "Input-only save is unavailable for this target."
@@ -775,21 +819,175 @@ func (m *Model) saveSetupInputs(values map[string]any) tea.Cmd {
 	}
 	preview := *m.pendingSetup
 	request := viewmodel.SetupInstallRequest{SetupRequest: m.packInstanceRequest(preview.Key), Inputs: map[string]any{}, ActiveInputGroups: m.form.ActiveInputGroups(), ResetInputs: m.form.ResetFields()}
+	resultKey := ""
+	if preview.UI != nil {
+		var saves []catalog.UIAction
+		for _, action := range preview.UI.Actions {
+			if action.Type == "save" && action.PublishSkill && action.GeneratorResult == "current" && m.manifestActionInSection(m.form.SectionID(), action) {
+				saves = append(saves, action)
+			}
+		}
+		if len(selectedAction) == 0 && len(saves) > 1 {
+			m.output = "Choose the Save action for the table you want to save."
+			m.form.PrepareRetry(m.output)
+			return nil
+		}
+		for _, action := range saves {
+			if len(selectedAction) > 0 && selectedAction[0] != action.ID {
+				continue
+			}
+			resultKey = m.manifestResultKey(m.form.SectionID(), action.ID)
+			if action.Skill != m.workspace.SkillBySection[resultKey] {
+				m.output = "Scan the skill selected by this Save action before saving."
+				m.form.PrepareRetry(m.output)
+				return nil
+			}
+			if m.workspace.GeneratedBySection[resultKey] == nil {
+				m.output = "Scan before saving so the skill uses the displayed result."
+				m.form.PrepareRetry(m.output)
+				return nil
+			}
+			request.Generated = m.workspace.GeneratedBySection[resultKey]
+			request.GeneratedSkill = action.Skill
+			request.TableEdits = make(map[string]map[string]map[string]any, len(preview.TableEdits))
+			for id, edits := range preview.TableEdits {
+				request.TableEdits[id] = edits
+			}
+			for _, table := range m.manifestResultTables(resultKey) {
+				if edits, ok := m.workspace.TableEdits[table.ID]; ok {
+					request.TableEdits[table.ID] = edits
+				}
+			}
+			break
+		}
+	}
+	request.SharedApprovals = sharedApprovals(preview, values)
+	managed := m.workspace.Managed != nil
+	standaloneSection := strings.HasPrefix(m.form.SectionID(), "manifest-section:")
+	instanceSection := managed && m.form.SectionID() == sectionInstanceSettingsID
+	if managed && standaloneSection && m.workspace.Managed.Key.SharedInstance {
+		request.InstanceOnly = true
+		request.Ref = m.workspace.InstanceRef
+		request.Ref.Name = m.workspace.Managed.Name
+	}
+	if managed {
+		if instanceSection || !strings.HasSuffix(m.form.SectionID(), ":shared") {
+			request.SharedApprovals = nil
+		}
+		filtered := []string{}
+		for _, name := range request.ResetInputs {
+			for _, input := range preview.Inputs {
+				if input.Definition.Name == name && (input.Definition.Scope == "instance") == instanceSection {
+					filtered = append(filtered, name)
+				}
+			}
+		}
+		request.ResetInputs = filtered
+		if standaloneSection {
+			request.ResetInputs = nil
+			request.ActiveInputGroups = nil
+		}
+		if instanceSection {
+			request.InstanceOnly = m.workspace.Managed.Key.SharedInstance
+			request.Ref = m.workspace.InstanceRef
+			request.Ref.Name = m.workspace.Managed.Name
+			selected, _ := values[m.pendingSetupField].([]string)
+			request.DestinationIDs = append([]string{}, selected...)
+			request.ItemIDs = append([]string(nil), preview.SelectedItemIDs...)
+			request.DefaultSelection = preview.DefaultSelection
+			if m.pendingSetupItemsField != "" {
+				items, _ := values[m.pendingSetupItemsField].([]string)
+				request.ItemIDs = append([]string{}, items...)
+				request.DefaultSelection = preview.DefaultSelection && !m.pendingSetupItemsTouched
+			}
+		}
+	}
 	for _, input := range preview.Inputs {
+		if standaloneSection {
+			continue
+		}
+		if managed && (input.Definition.Scope == "instance") != instanceSection {
+			continue
+		}
+		if managed && !instanceSection && input.Definition.Shared != strings.HasSuffix(m.form.SectionID(), ":shared") {
+			continue
+		}
 		if !input.Editable {
+			continue
+		}
+		if (input.Definition.Shared || input.Definition.VaultPath != "") && input.Definition.Type != "secret" && !m.form.HasUnsavedField(input.Definition.Name) {
 			continue
 		}
 		if value, exists := values[input.Definition.Name]; exists {
 			request.Inputs[input.Definition.Name] = value
 		}
 	}
-	inputsChanged := m.hasUnsavedSetupInputs()
-	ctx, key, destination := m.ctx, preview.Key, m.pendingSetupField
+	inputsChanged := m.hasUnsavedSetupInputs() || m.form.HasUnsavedChanges()
+	var savedFields []string
+	if managed {
+		if standaloneSection {
+			savedFields = []string{}
+		}
+		for _, input := range preview.Inputs {
+			if standaloneSection {
+				continue
+			}
+			if (input.Definition.Scope == "instance") != instanceSection {
+				continue
+			}
+			if !instanceSection && input.Definition.Shared != strings.HasSuffix(m.form.SectionID(), ":shared") {
+				continue
+			}
+			savedFields = append(savedFields, input.Definition.Name)
+			if field := preview.SharedApprovalFields[input.Definition.Name]; field != "" {
+				savedFields = append(savedFields, field)
+			}
+		}
+		if instanceSection {
+			savedFields = append(savedFields, m.pendingSetupField, m.pendingSetupItemsField)
+		}
+	}
+	if request.Generated != nil && !instanceSection {
+		request.ItemIDs = append([]string(nil), preview.SelectedItemIDs...)
+		request.DefaultSelection = preview.DefaultSelection
+		for _, destination := range preview.Destinations {
+			if destination.Selected {
+				request.DestinationIDs = append(request.DestinationIDs, destination.ID)
+			}
+		}
+	}
+	ctx, key, destination, tableSectionID := m.ctx, preview.Key, m.pendingSetupField, resultKey
 	m.busy, m.action = true, "save inputs"
 	return func() tea.Msg {
-		err := backend.UISaveInputs(ctx, request)
+		var err error
+		if instanceSection {
+			if combined, ok := m.backend.(setupInstanceSaveBackend); ok {
+				var result viewmodel.OperationResult
+				result, err = combined.UISaveInstanceSettings(ctx, request)
+				if err != nil && result.Saved {
+					err = savedInstanceSettingsError{cause: err}
+				}
+			} else {
+				err = errors.New("combined instance and agent settings are unavailable")
+			}
+		} else {
+			err = backend.UISaveInputs(ctx, request)
+			if err == nil && request.Generated != nil && len(request.DestinationIDs) > 0 {
+				if installer, ok := m.backend.(setupAgentInstallBackend); ok {
+					_, err = installer.UIInstallAgents(ctx, request)
+				} else {
+					err = errors.New("skill installation service unavailable")
+				}
+				if err != nil {
+					err = savedInstanceSettingsError{cause: err}
+				}
+			}
+		}
 		var attention savedInputsAttention
 		if err == nil || (errors.As(err, &attention) && attention.InputsSaved()) {
+			if request.TableEdits != nil {
+				preview.TableEdits = request.TableEdits
+			}
 			validationPreview := preview
 			validationPreview.Inputs = append([]viewmodel.SetupInput(nil), preview.Inputs...)
 			resetInputNames := make(map[string]bool, len(request.ResetInputs))
@@ -800,6 +998,9 @@ func (m *Model) saveSetupInputs(values map[string]any) tea.Cmd {
 			for i := range preview.Inputs {
 				input := &preview.Inputs[i]
 				name := input.Definition.Name
+				if approval, exists := request.SharedApprovals[name]; exists {
+					input.SharedApproved = approval.Allowed
+				}
 				if resetInputNames[name] {
 					continue
 				}
@@ -815,8 +1016,21 @@ func (m *Model) saveSetupInputs(values map[string]any) tea.Cmd {
 			}
 			preview.Configured, preview.ValidationIssues = validateSavedSetupInputs(validationPreview, request.Inputs, request.ActiveInputGroups, request.ResetInputs)
 		}
-		return setupInputsSavedMsg{key: key, preview: preview, destinationField: destination, err: err, inputsChanged: inputsChanged}
+		return setupInputsSavedMsg{key: key, preview: preview, destinationField: destination, err: err, inputsChanged: inputsChanged, savedFields: savedFields, tableSaved: request.TableEdits != nil, tableSectionID: tableSectionID}
 	}
+}
+
+func sharedApprovals(preview viewmodel.SetupPreview, values map[string]any) map[string]viewmodel.SharedInputApproval {
+	approvals := map[string]viewmodel.SharedInputApproval{}
+	for _, input := range preview.Inputs {
+		field := preview.SharedApprovalFields[input.Definition.Name]
+		if field == "" {
+			continue
+		}
+		allowed, _ := values[field].(bool)
+		approvals[input.Definition.Name] = viewmodel.SharedInputApproval{Path: input.SharedPath, Allowed: allowed}
+	}
+	return approvals
 }
 
 func applySetupInputResetsToPreview(preview *viewmodel.SetupPreview, resetInputs []string) {
@@ -1076,6 +1290,7 @@ func (m *Model) applySetupWithReset(values map[string]any, resetInputs []string)
 		Inputs:       inputs, ActiveInputGroups: activeGroups, ResetInputs: append([]string(nil), resetInputs...), DestinationIDs: destinations, Uninstall: uninstallingAgents,
 		DefaultSelection: preview.DefaultSelection,
 	}
+	request.SharedApprovals = sharedApprovals(preview, values)
 	if m.pendingSetupItemsField != "" {
 		items, _ := values[m.pendingSetupItemsField].([]string)
 		request.ItemIDs = make([]string, len(items))
@@ -1232,7 +1447,7 @@ func setupTargetLabel(key state.Key) string {
 	// Instance references reuse the legacy Target storage slot for identity.
 	// Keep that compatibility detail out of user-facing operation progress.
 	if key.Environment == "" && key.Source != "" && key.Target != "" {
-		parts = append(parts, "Instance "+key.Target)
+		parts = append(parts, "Target "+key.Target)
 		return strings.Join(parts, " · ")
 	}
 	if key.Environment != "" || key.Target != "" {

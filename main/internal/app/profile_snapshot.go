@@ -362,6 +362,19 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 		snapshot.Instances = append(snapshot.Instances, row)
 		snapshot.Profiles = append(snapshot.Profiles, row)
 	}
+	if p.InstanceMapping() == "shared" {
+		sharedKey := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+		for _, record := range records {
+			if record.Key == sharedKey {
+				snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{Key: sharedKey, Name: p.ID, Targets: append([]viewmodel.CapabilityInstance(nil), snapshot.Instances...)})
+				break
+			}
+		}
+	} else {
+		for _, target := range snapshot.Instances {
+			snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{Key: target.Key, Name: target.Ref.Name, Targets: []viewmodel.CapabilityInstance{target}})
+		}
+	}
 	return snapshot, nil
 }
 

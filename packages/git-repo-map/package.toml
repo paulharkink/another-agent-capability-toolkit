@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 id = "git-repo-map"
 name = "Local Git Repository Map"
 
@@ -6,7 +6,7 @@ name = "Local Git Repository Map"
 name = "git-repo-map"
 files = []
 
-[[inputs]]
+[[instance.inputs]]
 name = "scan_roots"
 config_key = "scan_roots"
 type = "directory"
@@ -15,7 +15,7 @@ required = true
 multiple = true
 min_items = 1
 
-[[inputs]]
+[[instance.inputs]]
 name = "hosts"
 config_key = "hosts"
 type = "string"
@@ -27,14 +27,60 @@ source = "SKILL.md.mustache"
 destination = "SKILL.md"
 
 [generator]
-command = ["bin/repo-map"]
+command = ["bin/repo-map", "--grouped"]
 timeout_seconds = 300
 
 [generator.windows]
-command = ["bin/repo-map.exe"]
+command = ["bin/repo-map.exe", "--grouped"]
 
 [ui]
+[[ui.actions]]
+id = "scan"
+label = "Scan repositories"
+type = "run_generator"
+
+[[ui.actions]]
+id = "save"
+label = "Save"
+type = "save"
+publish_skill = true
+generator_result = "current"
+
+[[ui.tables]]
+id = "repositories"
+rows_from = "generated.repositories"
+row_key = ["host", "name"]
+
+[[ui.tables.columns]]
+field = "host"
+label = "Git host"
+editable = false
+
+[[ui.tables.columns]]
+field = "name"
+label = "Repository"
+editable = false
+
+[[ui.tables.columns]]
+field = "paths"
+label = "Local checkouts"
+editable = false
+
+[[ui.tables.columns]]
+field = "note"
+label = "Notes"
+type = "string"
+editable = true
+
+[[ui.tables.columns]]
+field = "hidden"
+label = "Hide"
+type = "boolean"
+editable = true
+
 [[ui.sections]]
 id = "repositories"
 title = "Repositories"
 fields = ["scan_roots", "hosts"]
+tables = ["repositories"]
+actions = ["scan", "save"]

@@ -13,8 +13,8 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/process"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/versioninfo"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 	"io"
 	"os"
 	"path/filepath"
@@ -268,33 +268,56 @@ func (s *Service) saveAnswers(k state.Key, p catalog.Package, values map[string]
 }
 
 func (s *Service) saveAnswersWithReset(k state.Key, p catalog.Package, values map[string]any, skillsOnly bool, resetInputs []string) error {
-	return s.saveAnswersWithActiveGroups(k, p, values, skillsOnly, resetInputs, nil)
+	return s.saveAnswersWithActiveGroups(k, p, values, skillsOnly, resetInputs, nil, nil, nil)
 }
 
-func (s *Service) saveAnswersWithActiveGroups(k state.Key, p catalog.Package, values map[string]any, skillsOnly bool, resetInputs []string, activeGroups map[string]string) error {
+func (s *Service) saveAnswersWithActiveGroups(k state.Key, p catalog.Package, values map[string]any, skillsOnly bool, resetInputs []string, activeGroups map[string]string, choices map[string]viewmodel.SharedInputApproval, submitted map[string]any) error {
+	before, err := s.Store.VaultInputBindings(k)
+	if err != nil {
+		return err
+	}
+	if err := s.ensurePrivateVaultBindings(k, p, choices); err != nil {
+		return err
+	}
+	after, err := s.Store.VaultInputBindings(k)
+	if err != nil {
+		return err
+	}
 	reset := make(map[string]bool, len(resetInputs))
 	for _, name := range resetInputs {
 		reset[name] = true
 	}
 	safe := map[string]any{}
 	for _, d := range p.Inputs {
-		if d.Type != "secret" && !reset[d.Name] {
+		if !vaultBackedInput(d) && !reset[d.Name] {
 			if v, ok := values[d.Name]; ok {
 				safe[d.Name] = v
 			}
 		}
 	}
 	secrets := map[string]any{}
+	clearedVaultInputs := []string{}
 	for _, d := range p.Inputs {
-		if d.Type == "secret" {
+		if vaultBackedInput(d) {
 			if !reset[d.Name] {
+				if d.Shared && before[d.Name].Path != after[d.Name].Path {
+					if value, explicitlySubmitted := submitted[d.Name]; explicitlySubmitted {
+						secrets[d.Name] = value
+					}
+					continue
+				}
 				if value, ok := values[d.Name]; ok {
+					if text, isText := value.(string); d.Type != "secret" && isText && text == "" {
+						clearedVaultInputs = append(clearedVaultInputs, d.Name)
+						continue
+					}
 					secrets[d.Name] = value
 				}
 			}
 		}
 	}
 	secretResets := append([]string(nil), resetInputs...)
+	secretResets = append(secretResets, clearedVaultInputs...)
 	for _, definition := range p.MCPDefinitions() {
 		if definition.VaultAuthEnv == "" {
 			continue
@@ -326,10 +349,14 @@ func (s *Service) saveAnswersWithActiveGroups(k state.Key, p catalog.Package, va
 	if err != nil {
 		return err
 	}
-	if err := s.Store.SaveSecretInputs(k, secrets, secretResets); err != nil {
+	previousSecrets, err = s.instanceSecrets(p, k, previousSecrets)
+	if err != nil {
 		return err
 	}
-	if err := s.Store.SaveAnswersWithActiveInputGroups(k, safe, activeGroups); err != nil {
+	if err := s.saveScopedSecrets(p, k, secrets, secretResets); err != nil {
+		return err
+	}
+	if err := s.saveScopedAnswers(p, k, safe, activeGroups); err != nil {
 		rollbackValues := map[string]any{}
 		rollbackResets := []string{}
 		affectedNames := map[string]bool{}
@@ -346,7 +373,7 @@ func (s *Service) saveAnswersWithActiveGroups(k state.Key, p catalog.Package, va
 				rollbackResets = append(rollbackResets, name)
 			}
 		}
-		if rollbackErr := s.Store.SaveSecretInputs(k, rollbackValues, rollbackResets); rollbackErr != nil {
+		if rollbackErr := s.saveScopedSecrets(p, k, rollbackValues, rollbackResets); rollbackErr != nil {
 			return errors.Join(err, fmt.Errorf("restore prior secret inputs: %w", rollbackErr))
 		}
 		return err
@@ -361,21 +388,21 @@ func (s *Service) saveAnswersWithActiveGroups(k state.Key, p catalog.Package, va
 	return nil
 }
 
-func restoreSecretInputs(store *state.Store, key state.Key, defs []catalog.Input, previous map[string]any) error {
+func (s *Service) restoreSecretInputs(key state.Key, p catalog.Package, previous map[string]any) error {
 	resetNames := []string{}
-	for _, def := range defs {
-		if def.Type == "secret" {
+	for _, def := range p.Inputs {
+		if vaultBackedInput(def) {
 			if _, existed := previous[def.Name]; !existed {
 				resetNames = append(resetNames, def.Name)
 			}
 		}
 	}
-	return store.SaveSecretInputs(key, previous, resetNames)
+	return s.saveScopedSecrets(p, key, previous, resetNames)
 }
 
 func hasSubmittedAuthentication(s *Service, p catalog.Package, k state.Key, submitted, previous map[string]any) bool {
 	for _, input := range p.Inputs {
-		if input.Type == "secret" && submitted[input.Name] != nil && submitted[input.Name] != "" {
+		if input.Type == "secret" && !blankSecretValue(submitted[input.Name]) {
 			return true
 		}
 		if input.Type == "file" {
@@ -400,7 +427,7 @@ func registrationName(k state.Key) string {
 	if k.Environment != "" {
 		parts = append(parts, k.Environment)
 	}
-	if k.Target != "default" {
+	if k.Target != "" && k.Target != "default" {
 		parts = append(parts, k.Target)
 	}
 	if k.MCPDefinition != "" {
@@ -520,6 +547,13 @@ type profileStartOptions struct {
 }
 
 func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Package, profile config.Instance, k state.Key, values map[string]any, interactive bool, options ...profileStartOptions) (mcp.Instance, error) {
+	parentKey, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
+	if err != nil {
+		return mcp.Instance{}, err
+	}
+	if err := s.ensurePrivateVaultBindings(parentKey, p); err != nil {
+		return mcp.Instance{}, err
+	}
 	if p.MCP == nil {
 		return mcp.Instance{}, invalid(errors.New("package has no MCP"))
 	}
@@ -618,6 +652,16 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		spec.VaultNamespaceID = parentKey.ID()
 		spec.VaultHandoffEnabled = true
 		spec.VaultSecretInputs = vaultInputs
+		inputNames := make([]string, 0, len(p.Inputs))
+		for _, input := range p.Inputs {
+			if vaultBackedInput(input) {
+				inputNames = append(inputNames, input.Name)
+			}
+		}
+		spec.VaultEntryPaths, spec.VaultInputPaths, err = s.Store.VaultEntriesForInputs(parentKey, inputNames)
+		if err != nil {
+			return mcp.Instance{}, err
+		}
 		revision, err := s.Store.SecretInputsRevision(parentKey)
 		if err != nil {
 			return mcp.Instance{}, err
@@ -695,11 +739,13 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		}
 		vaultNamespace, vaultEnabled := spec.VaultNamespaceID, spec.VaultHandoffEnabled
 		vaultInputs, vaultRevision := spec.VaultSecretInputs, spec.VaultSecretRevision
+		vaultEntries, vaultPaths := spec.VaultEntryPaths, spec.VaultInputPaths
 		vaultEnv := spec.Env
 		spec = *result.Runtime
 		if vaultEnabled {
 			spec.VaultNamespaceID, spec.VaultHandoffEnabled = vaultNamespace, vaultEnabled
 			spec.VaultSecretInputs, spec.VaultSecretRevision = vaultInputs, vaultRevision
+			spec.VaultEntryPaths, spec.VaultInputPaths = vaultEntries, vaultPaths
 			if spec.Env == nil {
 				spec.Env = map[string]string{}
 			}
@@ -771,13 +817,70 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
 		}
 		spec.VaultNamespaceID, spec.VaultHandoffEnabled = key.ID(), true
-		if spec.VaultSecretInputs == nil {
-			spec.VaultSecretInputs = make(map[string]string)
+		spec.VaultEntryPaths, spec.VaultInputPaths, err = s.clusterInspectorVaultAccess(key)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
 		}
-		spec.VaultSecretInputs["CLUSTER_INSPECTOR_KUBECONFIG"] = vault.ClusterInspectorCredentialName
 		if spec.NoNewPrivileges {
 			spec.Mounts = spec.Mounts[:len(spec.Mounts)-1]
 		}
+	}
+	if p.InstanceMapping() == "shared" {
+		targets, err := s.sharedTargetSpecs(p)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "start", err: err}
+		}
+		spec.SharedTargets = targets
+		entries, instancePaths, err := s.sharedTargetVaultEntries(p, k, targets)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "start", err: err}
+		}
+		spec.VaultEntryPaths = entries
+		spec.VaultInputPaths = instancePaths
+		instanceVaultEnv := map[string]string{}
+		for env, inputName := range spec.VaultSecretInputs {
+			if _, ok := instancePaths[inputName]; ok {
+				instanceVaultEnv[env] = inputName
+			}
+		}
+		spec.VaultSecretInputs = instanceVaultEnv
+		spec.VaultNamespaceID = k.ID()
+		spec.VaultSecretRevision, err = s.Store.SecretInputsRevision(sharedInputKey(k))
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "start", err: err}
+		}
+		spec.VaultHandoffEnabled = len(entries) > 0
+		for name := range spec.Env {
+			if strings.HasPrefix(name, "AACT_VAULT_SECRET_INPUT_") {
+				env := strings.TrimPrefix(name, "AACT_VAULT_SECRET_INPUT_")
+				if _, ok := instanceVaultEnv[env]; ok {
+					continue
+				}
+				delete(spec.Env, name)
+			}
+			if name == "AACT_VAULT_AUTH_ENV" {
+				if _, ok := instanceVaultEnv[spec.Env[name]]; !ok {
+					delete(spec.Env, name)
+				}
+			}
+		}
+		mount, err := s.sharedTargetConfigMount(k, targets)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "start", err: err}
+		}
+		spec.Mounts = append(spec.Mounts, mount)
+	}
+	for _, reader := range p.MCP.SkillReaders {
+		mount, err := s.skillReaderMount(reader)
+		if err != nil {
+			return mcp.Instance{}, operationFailure{step: "start", err: err}
+		}
+		for _, existing := range spec.Mounts {
+			if existing.Destination == mount.Destination {
+				return mcp.Instance{}, operationFailure{step: "start", err: fmt.Errorf("skill reader destination %q is already mounted", mount.Destination)}
+			}
+		}
+		spec.Mounts = append(spec.Mounts, mount)
 	}
 	if id, ok := ctx.Value(upgradeReplacementKey{}).(string); ok {
 		spec.ReplaceRunningID = id

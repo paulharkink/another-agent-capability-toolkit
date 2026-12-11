@@ -60,6 +60,7 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	handoff := filepath.Join(work, "aact-vault-handoff")
+	migrator := filepath.Join(work, "aact-vault-migrate")
 	build := func(program, path string, env ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "go", "build", "-o", path, "./main/cmd/"+program)
@@ -71,10 +72,12 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 	}
 	build("aact", bin)
 	build("inspector-helper", helper)
+	build("aact-vault-migrate", migrator)
 	build("aact-vault-handoff", handoff, "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
 	stateRoot := filepath.Join(work, "state")
 	const master = "isolated-cluster-fixture-vault-password"
-	const token = "isolated-kubernetes-fixture-secret-token"
+	token := managedFixtureToken(time.Now().Add(4 * time.Minute))
+	replacement := managedFixtureToken(time.Now().Add(time.Hour))
 	t.Setenv("AACT_BUNDLED_ROOT", packages)
 	t.Setenv("AACT_STATE_DIR", stateRoot)
 	t.Setenv("AACT_VAULT_PASSWORD", master)
@@ -101,7 +104,8 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 		}
 		return out
 	}
-	const instance = "synthetic"
+	fixtureID := sha256.Sum256([]byte(work))
+	instance := fmt.Sprintf("synthetic-%x", fixtureID[:6])
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -112,7 +116,8 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 		_ = exec.CommandContext(ctx, "docker", "image", "rm", buildTag).Run()
 	})
 	var versionRequests atomic.Int32
-	api, ca := managedClusterFixture(t, token, &versionRequests)
+	var rejectOriginal, replacementUsed atomic.Bool
+	api, ca := managedClusterFixture(t, token, replacement, &rejectOriginal, &replacementUsed, &versionRequests)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -162,9 +167,28 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, found, err := credentials.Get(key.ID(), vault.ClusterInspectorCredentialName)
-	if err != nil || !found || !bytes.Contains(record, []byte(token)) || !bytes.Contains(record, []byte(`"mode":"token"`)) {
+	entry := vault.ClusterInspectorCredentialEntry(key.Target)
+	fields, err := credentials.EntryFields(entry)
+	record, found := fields[vault.ClusterInspectorCredentialField].(string)
+	if err != nil || !found || !strings.Contains(record, token) || !strings.Contains(record, `"mode":"token"`) {
 		t.Fatalf("token authentication did not persist the managed kubeconfig in the vault (found=%t, err=%v)", found, err)
+	}
+
+	// Seed the encrypted layout shipped in #106, then upgrade while stopped.
+	run("daemon", "stop")
+	if err := credentials.Put(key.ID(), vault.ClusterInspectorCredentialName, []byte(record)); err != nil {
+		t.Fatal(err)
+	}
+	if err := credentials.SaveEntryFields(entry, nil, []string{vault.ClusterInspectorCredentialField}); err != nil {
+		t.Fatal(err)
+	}
+	migrate := exec.CommandContext(t.Context(), migrator, "--state-root", stateRoot, "--vault", filepath.Join(stateRoot, "credentials.kdbx"))
+	migrate.Stdin = strings.NewReader(master + "\n")
+	if out, err := migrate.CombinedOutput(); err != nil {
+		t.Fatalf("migrate managed credential: %v\n%s", err, out)
+	}
+	if _, found, err := credentials.Get(key.ID(), vault.ClusterInspectorCredentialName); err != nil || found {
+		t.Fatalf("old kubeconfig record remained after migration (found=%t, err=%v)", found, err)
 	}
 
 	var started struct{ Instances []mcp.Instance }
@@ -176,6 +200,31 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 		t.Fatalf("successful managed start did not remove the legacy kubeconfig: %v", err)
 	}
 	running := started.Instances[0]
+	deadline := time.Now().Add(10 * time.Second)
+	healthClient := &http.Client{Timeout: 5 * time.Second}
+	for !replacementUsed.Load() {
+		response, err := healthClient.Get(strings.TrimSuffix(running.URL, "/mcp") + "/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("Inspector did not start using its renewed service-account token")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fields, err = credentials.EntryFields(entry)
+	current, _ := fields[vault.ClusterInspectorCredentialField].(string)
+	if err != nil || !strings.Contains(current, replacement) {
+		t.Fatalf("renewed service-account token was not saved to the target entry: %v", err)
+	}
+	rejectOriginal.Store(true)
+	run("mcp", "stop", "cluster-inspector", "--instance", instance)
+	out = run(append([]string{"mcp", "start"}, args...)...)
+	if err := json.Unmarshal(out, &started); err != nil || len(started.Instances) != 1 {
+		t.Fatalf("restart did not report one running instance: %s (%v)", out, err)
+	}
+	running = started.Instances[0]
 	checkRuntime := `import json, os, ssl, urllib.error, urllib.request
 p = "/run/aact/vault.json"
 assert os.stat(p).st_mode & 0o777 == 0o400 and os.stat(p).st_uid == 0
@@ -231,7 +280,7 @@ fetch("/v1/secrets", 403)
 	var approved atomic.Bool
 	var prompts atomic.Int32
 	helperServer, target := approvalTarget(t, "fixture helper", approvalKey(t), daemonKey, func(_ context.Context, description string) approval.Outcome {
-		if !strings.Contains(description, `["kubectl","get","--raw","/version"] for "synthetic"`) {
+		if !strings.Contains(description, fmt.Sprintf(`["kubectl","get","--raw","/version"] for %q`, instance)) {
 			t.Errorf("helper did not receive expected operation: %q", description)
 		}
 		prompts.Add(1)
@@ -262,7 +311,7 @@ fetch("/v1/secrets", 403)
 			return err
 		}
 		value, err := os.ReadFile(path)
-		if bytes.Contains(value, []byte(token)) {
+		if bytes.Contains(value, []byte(token)) || bytes.Contains(value, []byte(replacement)) {
 			t.Errorf("plaintext Kubernetes token persisted in %s", path)
 		}
 		return err
@@ -271,7 +320,12 @@ fetch("/v1/secrets", 403)
 	}
 }
 
-func managedClusterFixture(t *testing.T, token string, reads *atomic.Int32) (string, string) {
+func managedFixtureToken(expiry time.Time) string {
+	claims := fmt.Sprintf(`{"sub":"system:serviceaccount:example:inspector","exp":%d}`, expiry.Unix())
+	return "fixture." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".signature"
+}
+
+func managedClusterFixture(t *testing.T, token, replacement string, rejectOriginal, replacementUsed *atomic.Bool, reads *atomic.Int32) (string, string) {
 	t.Helper()
 	const host = "host.docker.internal"
 	key := approvalKey(t)
@@ -287,14 +341,20 @@ func managedClusterFixture(t *testing.T, token string, reads *atomic.Int32) (str
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
+		credential := r.Header.Get("Authorization")
+		if credential != "Bearer "+replacement && (credential != "Bearer "+token || rejectOriginal.Load()) {
 			http.Error(w, "missing expected fixture credential", http.StatusUnauthorized)
 			return
+		}
+		if credential == "Bearer "+replacement {
+			replacementUsed.Store(true)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
 		case "POST /apis/authentication.k8s.io/v1/selfsubjectreviews":
 			io.WriteString(w, `{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","status":{"userInfo":{"username":"synthetic-cli","groups":["system:authenticated"]}}}`)
+		case "POST /api/v1/namespaces/example/serviceaccounts/inspector/token":
+			fmt.Fprintf(w, `{"status":{"token":%q}}`, replacement)
 		case "GET /version":
 			reads.Add(1)
 			io.WriteString(w, `{"major":"1","minor":"34","gitVersion":"fixture-kube-server"}`)

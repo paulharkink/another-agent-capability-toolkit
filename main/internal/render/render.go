@@ -7,6 +7,7 @@ import (
 	"github.com/cbroglie/mustache"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
+	"html"
 	"io"
 	"io/fs"
 	"os"
@@ -19,6 +20,7 @@ type Renderer struct {
 	Profile      *config.Profile
 	PackManifest string
 	Context      map[string]any
+	Generated    map[string]any
 }
 
 func Stage(ctx context.Context, p catalog.Package, inputs map[string]any, target config.Target, parent string) (string, error) {
@@ -76,7 +78,9 @@ func (r Renderer) Stage(ctx context.Context, p catalog.Package, inputs map[strin
 	}
 	var generated map[string]any
 	var e error
-	if r.Profile != nil {
+	if r.Generated != nil {
+		generated = r.Generated
+	} else if r.Profile != nil {
 		generated, e = g.GenerateProfile(ctx, p, inputs, *r.Profile, staging)
 	} else {
 		generated, e = g.Generate(ctx, p, inputs, target, staging)
@@ -87,6 +91,19 @@ func (r Renderer) Stage(ctx context.Context, p catalog.Package, inputs map[strin
 	contextValues := make(map[string]any, len(r.Context)+1)
 	for name, value := range r.Context {
 		contextValues[name] = value
+	}
+	if p.SchemaVersion == 2 {
+		contextValues["markdown_table_cell"] = mustache.LambdaFunc(func(text string, render mustache.RenderFunc) (string, error) {
+			value, err := render(text)
+			if err != nil {
+				return "", err
+			}
+			value = strings.ReplaceAll(value, "\r\n", "\n")
+			value = strings.ReplaceAll(value, "\r", "\n")
+			value = html.EscapeString(value)
+			value = strings.ReplaceAll(value, "|", "&#124;")
+			return strings.ReplaceAll(value, "\n", "<br>"), nil
+		})
 	}
 	if r.PackManifest != "" {
 		repository, e := PackRepository(r.PackManifest)

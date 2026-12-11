@@ -86,14 +86,14 @@ func TestDetachedVaultHTTPScopesAndPersistsContainerRevocation(t *testing.T) {
 	if err := vault.BindContainerToken(info, controlToken, "other-container", otherToken); err != nil {
 		t.Fatalf("bind second namespace token: %v", err)
 	}
-	scopedToken, err := vault.IssueContainerPrivateInputToken(info, controlToken, namespaceA, []string{"allowed_input"})
+	scopedToken, err := vault.IssueContainerEntryToken(info, controlToken, namespaceA, [][]string{{"vault-api", "target", "namespace-a"}})
 	if err != nil {
 		t.Fatalf("issue scoped private-input token through daemon control API: %v", err)
 	}
 	if err := vault.BindContainerToken(info, controlToken, "scoped-container", scopedToken); err != nil {
 		t.Fatalf("bind scoped private-input token: %v", err)
 	}
-	otherScopedToken, err := vault.IssueContainerPrivateInputToken(info, controlToken, namespaceB, []string{"allowed_input"})
+	otherScopedToken, err := vault.IssueContainerEntryToken(info, controlToken, namespaceB, [][]string{{"vault-api", "target", "namespace-b"}})
 	if err != nil {
 		t.Fatalf("issue second namespace private-input token: %v", err)
 	}
@@ -218,7 +218,6 @@ func TestDetachedVaultHTTPScopesAndPersistsContainerRevocation(t *testing.T) {
 		path   string
 		body   io.Reader
 	}{
-		{http.MethodGet, "/v1/private-inputs/other_input", nil},
 		{http.MethodGet, "/v1/secrets", nil},
 		{http.MethodGet, "/v1/secrets/aact-private-inputs-v1", nil},
 		{http.MethodPut, "/v1/secrets/allowed_input", strings.NewReader(`{"value":"unauthorized-write"}`)},
@@ -245,6 +244,26 @@ func TestDetachedVaultHTTPScopesAndPersistsContainerRevocation(t *testing.T) {
 		if value.Value != "other-namespace-private-value" {
 			t.Fatalf("private input returned across namespace boundary: %q", value.Value)
 		}
+	}
+	if err := vault.UpdateContainerEntryAccess(info, controlToken, "scoped-container", [][]string{{"vault-api", "target", "namespace-b"}}, map[string]string{"allowed_input": "vault-api/target/namespace-b/allowed_input"}); err != nil {
+		t.Fatalf("update running token policy: %v", err)
+	}
+	response := request(client, scopedToken, http.MethodGet, "/v1/entries/vault-api/target/namespace-a", nil)
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("removed entry remains accessible: %d", response.StatusCode)
+	}
+	response = request(client, scopedToken, http.MethodGet, "/v1/private-inputs/allowed_input", nil)
+	var updated struct {
+		Value string `json:"value"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&updated); err != nil {
+		response.Body.Close()
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK || updated.Value != "other-namespace-private-value" {
+		t.Fatalf("updated policy was not applied to the existing token: %d", response.StatusCode)
 	}
 
 	if err := vault.StopDetached(info, controlToken); err != nil {

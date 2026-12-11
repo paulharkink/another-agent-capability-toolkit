@@ -159,6 +159,11 @@ func TestArchiveContracts(t *testing.T) {
 			}
 			for _, name := range []string{
 				"README.md", "LICENSE", "install.sh", "install.ps1", "packages/cluster-inspector/package.toml", "packages/git-provider/package.toml",
+				"packages/polyrepo/container/Dockerfile",
+				"packages/polyrepo/container/LICENSE",
+				"packages/polyrepo/container/THIRD_PARTY_NOTICES.md",
+				"packages/polyrepo/container/bin/aact-polyrepo-linux-amd64",
+				"packages/polyrepo/container/bin/aact-polyrepo-linux-arm64",
 				"main/packages/git-provider/mcp/github/Dockerfile",
 				"main/packages/git-provider/mcp/github/child_process_windows.go",
 				"main/packages/git-provider/mcp/gitlab/Dockerfile",

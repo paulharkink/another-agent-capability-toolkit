@@ -5,6 +5,7 @@ before:
   hooks:
     - ./scripts/build-vault-handoff-helpers.sh
     - ./scripts/approval/build-release-helpers.sh
+    - ./scripts/build-polyrepo-binaries.sh build/polyrepo-helpers {{ .Version }}
 
 builds:
   - id: aact
@@ -21,6 +22,13 @@ builds:
   - id: inspector-helper
     main: ./main/cmd/inspector-helper
     binary: bin/inspector-helper
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    env: [CGO_ENABLED=0]
+
+  - id: vault-migrate
+    main: ./main/cmd/aact-vault-migrate
+    binary: bin/aact-vault-migrate
     goos: [darwin, linux, windows]
     goarch: [amd64, arm64]
     env: [CGO_ENABLED=0]
@@ -84,6 +92,7 @@ archives:
   - ids:
       - aact
       - inspector-helper
+      - vault-migrate
       - find-session
       - repo-map
       - cluster-inspector-helper
@@ -126,6 +135,13 @@ archives:
       - src: build/vault-handoff-helpers/aact-vault-handoff-linux-*
         dst: dist/helpers
         strip_parent: true
+      - src: build/polyrepo-helpers/aact-polyrepo-linux-*
+        dst: packages/polyrepo/container/bin
+        strip_parent: true
+      - src: LICENSE
+        dst: packages/polyrepo/container/LICENSE
+      - src: THIRD_PARTY_NOTICES.md
+        dst: packages/polyrepo/container/THIRD_PARTY_NOTICES.md
 
 checksum:
   name_template: checksums.txt
@@ -138,4 +154,6 @@ release:
   extra_files:
     - glob: install.sh
     - glob: install.ps1
+    - glob: schemas/capability-v1.schema.json
+    - glob: schemas/capability-v2.schema.json
   replace_existing_artifacts: true

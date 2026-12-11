@@ -10,12 +10,20 @@ Consult it before assuming a repository's directory. Match both the host and
 repository name; names can be identical on different servers. Repository names
 retain their original case.
 
+When Polyrepo is available, prefer its combined repository map for choosing
+where to work: it includes this local map and the configured nodes' maps. This
+skill describes only this machine's local checkouts.
+
 ## Local checkouts
 
-| Host | Repository | Local path |
-| --- | --- | --- |
+| Host | Repository | Local path | Notes |
+| --- | --- | --- | --- |
 {{#generated.repositories}}
-| `{{{host}}}` | `{{{name}}}` | `{{{path}}}` |
+{{^hidden}}
+{{#paths}}
+| `{{{host}}}` | `{{{name}}}` | `{{{.}}}` | {{#context.markdown_table_cell}}{{{note}}}{{/context.markdown_table_cell}} |
+{{/paths}}
+{{/hidden}}
 {{/generated.repositories}}
 {{^generated.repositories}}
 
@@ -29,6 +37,8 @@ filters, then regenerate the skill if another checkout should be included.
   `team/widget`, to identify a repository.
 - When several paths match, inspect their branch and working changes before
   choosing one. Preserve existing changes and follow that checkout's AGENTS.md.
+- Consider the notes when deciding whether this machine can perform the task.
+  Notes apply to all listed checkouts of that repository on this machine.
 - Check that the path still exists before using it. A missing entry means the
   checkout was not found within the selected roots at generation time; it does
   not establish whether the repository exists on its server.

@@ -467,8 +467,6 @@ func TestTUISavedBrowserAttentionShowsViewer(t *testing.T) {
 	model, _ := browserLoginTUIWorkspaceWithBackend(t, `["sh", "-c", "printf '{}' "]`, false, func(s *app.Service) tui.Backend { return attentionSaveBackend{s} })
 	model, _ = model.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyUp})
-	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyUp})
-	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	model, cmd := model.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	for i := 0; i < 4 && cmd != nil; i++ {
 		model, cmd = model.Update(cmd())
@@ -478,8 +476,6 @@ func TestTUISavedBrowserAttentionShowsViewer(t *testing.T) {
 		t.Fatalf("saved browser attention did not show the viewer and saved state:\n%s", view)
 	}
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	view = ansi.Strip(model.View().Content)
 	if !strings.Contains(view, "Inputs: Saved") || strings.Contains(view, "Save changed inputs first") {
@@ -550,6 +546,7 @@ func browserLoginTUIWorkspaceWithBackend(t *testing.T, authenticateCommand strin
 		t.Fatal("opening the selected Capability Instance did not request its workspace")
 	}
 	model, _ = model.Update(cmd())
+	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	return model, runtime
 }
