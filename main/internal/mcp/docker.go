@@ -37,6 +37,9 @@ type PortMapping struct {
 	ContainerPort int `json:"container_port"`
 }
 type RunSpec struct {
+	// ReplaceRunningID requests a transactional replacement of this exact
+	// locally owned running container during an AACT upgrade.
+	ReplaceRunningID  string                 `json:"-"`
 	BrowserController *BrowserControllerSpec `json:"browser_controller,omitempty"`
 	BrowserVaultKey   *state.Key             `json:"-"`
 	User              string                 `json:"user,omitempty"`
@@ -770,6 +773,10 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 			replacingRegistrationName = true
 		}
 	}
+	forceUpgrade := s.ReplaceRunningID != ""
+	if forceUpgrade && (inspectErr != nil || old.ID != s.ReplaceRunningID || !old.State.Running) {
+		return Instance{}, errors.New("the MCP captured before upgrade is no longer the same running container")
+	}
 	if inspectErr == nil {
 		if ownership(old, k, installationID, rows) != "local" {
 			return Instance{}, errors.New("container name collision: the readable name belongs to another installation, key, or an unknown owner")
@@ -794,7 +801,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		if existingName := old.Config.Labels["aact.registration_name"]; !replacingRegistrationName && existingName != "" && existingName != s.RegistrationName {
 			return Instance{}, errors.New("container name collision: different MCP registration names normalize to the same Docker name")
 		}
-		if old.State.Running && !replacingRegistrationName {
+		if old.State.Running && !replacingRegistrationName && !forceUpgrade {
 			if old.Config.Labels["aact.spec"] != expected["aact.spec"] {
 				return Instance{}, ErrRunningWithDifferentSettings
 			}
@@ -901,7 +908,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	}
 	a = append(a, image)
 	a = append(a, s.Args...)
-	committed, renamed := false, false
+	committed, renamed, stoppedForUpgrade := false, false, false
 	createdID := ""
 	browserRegistered := false
 	defer func() {
@@ -923,15 +930,34 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 			_, removeErr := r.run(cleanupCtx, []string{"rm", "--force", createdID})
 			cleanupErr = errors.Join(cleanupErr, removeErr)
 		}
+		if stoppedForUpgrade && previous != nil {
+			if renamed {
+				if _, e := r.run(cleanupCtx, []string{"rename", previous.ID, name}); e != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restore old container name: %w", e))
+				} else {
+					renamed = false
+				}
+			}
+			if !renamed {
+				if _, e := r.run(cleanupCtx, []string{"start", previous.ID}); e != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restart previous container: %w", e))
+				} else if e := r.restoreUpgradeHandoff(cleanupCtx, k, s, *previous, name); e != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restore previous container credentials: %w", e))
+				} else if e := r.checkHealth(cleanupCtx, instance(*previous).URL, s.Transport); e != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("check restored container: %w", e))
+				}
+			}
+		}
 		if cleanupErr != nil {
 			startErr = errors.Join(startErr, fmt.Errorf("MCP startup cleanup failed: %w", cleanupErr))
 		}
 	}()
 	if previous != nil {
-		if previous.State.Running && replacingRegistrationName {
+		if previous.State.Running && (replacingRegistrationName || forceUpgrade) {
 			if _, e := r.run(ctx, []string{"stop", previous.ID}); e != nil {
 				return Instance{}, fmt.Errorf("stop prior MCP runtime before registration-name replacement: %w", e)
 			}
+			stoppedForUpgrade = forceUpgrade
 		}
 		if previous.Config.Labels["aact.browser_auth"] == "1" {
 			if err := r.pauseBrowserWithDaemon(previous.ID); err != nil {

@@ -934,7 +934,7 @@ func (m *Model) managementView() tea.View {
 	}
 	menubar := " F9 Main menu: Agents | Settings | Help"
 	scope := " Capability Pack: " + m.settings["source"] + " · Instance root: " + shortPath(m.environmentRoot()) + " · Managing: " + runtime.GOOS + "/" + runtime.GOARCH
-	lines[0] = "╔" + managementGold.Render(fit(" AACT · Another Agent Capability Toolkit", width-2)) + "╗"
+	lines[0] = "╔" + managementGold.Render(fit(applicationTitle(), width-2)) + "╗"
 	lines[1] = "║" + fit(menubar, width-2) + "║"
 	lines[2] = "║" + fit(scope, width-2) + "║"
 	lines[3] = "╠" + strings.Repeat("═", width-2) + "╣"

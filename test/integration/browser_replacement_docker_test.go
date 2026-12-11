@@ -181,6 +181,26 @@ func TestDockerBrowserAuthenticationSurvivesMCPReplacement(t *testing.T) {
 	}
 	docker("container", "stop", "--time", "1", strings.TrimSpace(string(oldHelper)))
 
+	badContext := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badContext, "Dockerfile"), []byte("FROM scratch\nCMD [\"/nonexistent-command\"]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badImage := fmt.Sprintf("aact-test/browser-failed-upgrade:%x", time.Now().UnixNano())
+	docker("build", "--tag", badImage, badContext)
+	t.Cleanup(func() { _ = exec.Command("docker", "image", "rm", badImage).Run() })
+	failedUpgrade := spec
+	failedUpgrade.Image = badImage
+	failedUpgrade.ReplaceRunningID = first.ID
+	if _, err := manager.Start(ctx, key, failedUpgrade); err == nil {
+		t.Fatal("invalid upgrade image unexpectedly started")
+	}
+	if err := mcp.Health(ctx, first.URL, "streamable-http"); err != nil {
+		t.Fatalf("restored browser-auth MCP is not healthy: %v", err)
+	}
+	if _, err := manager.StartBrowser(ctx, key); err != nil {
+		t.Fatalf("restored browser-auth MCP could not reopen its browser: %v", err)
+	}
+
 	replacementSpec := spec
 	replacementSpec.RegistrationName = "browser-replacement-next"
 	replacement, err := manager.Start(ctx, key, replacementSpec)

@@ -121,54 +121,97 @@ func installWithDaemonLifecycle(ctx context.Context, version string, errOut io.W
 }
 
 func installWithDaemonLifecycleAtRoot(ctx context.Context, rootOverride, version string, errOut io.Writer, install func() error) error {
-	stateRoot := state.DefaultRoot(runtime.GOOS, homeDirectory(), os.Getenv)
-	unlockManager, err := vault.LockDaemonManager(stateRoot)
-	if err != nil {
-		return fmt.Errorf("lock AACT daemon lifecycle during update: %w", err)
-	}
-	defer unlockManager()
-	info, err := vault.ReadDaemonInfo(stateRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return install()
-	}
-	if err != nil {
-		return fmt.Errorf("read AACT daemon metadata before update: %w", err)
-	}
-	if !vault.DaemonRunning(info) {
-		return install()
-	}
-	apiListenAddress, err := vault.APIListenAddressForDaemon(info)
-	if err != nil {
-		return fmt.Errorf("preserve the running Vault API endpoint before update: %w", err)
-	}
-	password, controlToken, manualUnlock, err := daemonControlCredentials(stateRoot, errOut, "updating AACT while its daemon is running")
+	store, err := state.OpenReadOnly("")
 	if err != nil {
 		return err
 	}
-	defer clear(password)
-	defer clear(controlToken)
-	if manualUnlock && term.IsTerminal(int(os.Stdin.Fd())) && confirmVaultCredentialSave(os.Stdin, errOut) {
-		if err := setVaultCredential(stateRoot, password); err != nil {
-			fmt.Fprintln(errOut, "Could not save the vault password to the OS credential store; the daemon remains available for this session.")
+	unlockUpgrade, err := vault.LockUpgradeManager(store.Root())
+	if err != nil {
+		return fmt.Errorf("cannot acquire upgrade lock; another AACT upgrade may be running: %w", err)
+	}
+	defer unlockUpgrade()
+	running, stateRoot, err := runningMCPsBeforeUpgrade(ctx)
+	if err != nil {
+		return err
+	}
+	var restartPassword []byte
+	defer func() { clear(restartPassword) }()
+	err = func() error {
+		unlockManager, err := vault.LockDaemonManager(stateRoot)
+		if err != nil {
+			return fmt.Errorf("lock AACT daemon lifecycle during update: %w", err)
 		}
-	}
-	if err := vault.StopDetached(info, controlToken); err != nil {
-		return fmt.Errorf("stop AACT daemon before update: %w", err)
-	}
-	if err := install(); err != nil {
-		return fmt.Errorf("%w; AACT daemon remains stopped", err)
+		defer unlockManager()
+		info, err := vault.ReadDaemonInfo(stateRoot)
+		if errors.Is(err, os.ErrNotExist) {
+			return install()
+		}
+		if err != nil {
+			return fmt.Errorf("read AACT daemon metadata before update: %w", err)
+		}
+		if !vault.DaemonRunning(info) {
+			return install()
+		}
+		apiListenAddress, err := vault.APIListenAddressForDaemon(info)
+		if err != nil {
+			return fmt.Errorf("preserve the running Vault API endpoint before update: %w", err)
+		}
+		password, controlToken, manualUnlock, err := daemonControlCredentials(stateRoot, errOut, "updating AACT while its daemon is running")
+		if err != nil {
+			return err
+		}
+		defer clear(password)
+		defer clear(controlToken)
+		if len(running) > 0 {
+			restartPassword = append([]byte(nil), password...)
+		}
+		if manualUnlock && term.IsTerminal(int(os.Stdin.Fd())) && confirmVaultCredentialSave(os.Stdin, errOut) {
+			if err := setVaultCredential(stateRoot, password); err != nil {
+				fmt.Fprintln(errOut, "Could not save the vault password to the OS credential store; the daemon remains available for this session.")
+			}
+		}
+		if err := vault.StopDetached(info, controlToken); err != nil {
+			return fmt.Errorf("stop AACT daemon before update: %w", err)
+		}
+		if err := install(); err != nil {
+			return fmt.Errorf("%w; AACT daemon remains stopped", err)
+		}
+		if targetDaemonKind(version) == daemonTargetNone {
+			return nil
+		}
+		newExecutable, err := installedExecutablePathForVersionAtRoot(version, rootOverride)
+		if err != nil {
+			return fmt.Errorf("installed AACT %s but could not locate its executable: %w; daemon remains stopped", version, err)
+		}
+		if _, err := startDaemonForVersionLocked(newExecutable, version, stateRoot, password, apiListenAddress); err != nil {
+			return fmt.Errorf("installed AACT %s but failed to start its daemon: %w; installation remains active and the daemon remains stopped", version, err)
+		}
+		return nil
+	}()
+	if err != nil || len(running) == 0 {
+		return err
 	}
 	if targetDaemonKind(version) == daemonTargetNone {
-		return nil
+		return errors.New("AACT is installed, but running MCPs were not updated because this historical release has no AACT daemon")
+	}
+	if len(restartPassword) == 0 {
+		if _, statErr := os.Stat(filepath.Join(stateRoot, "credentials.kdbx")); errors.Is(statErr, os.ErrNotExist) {
+			return errors.New("AACT is installed, but running MCPs were not updated: this installation has no shared vault; open AACT to create one, then start the affected instances")
+		} else if statErr != nil {
+			return fmt.Errorf("AACT is installed, but the shared vault cannot be inspected: %w", statErr)
+		}
+		password, token, _, unlockErr := daemonControlCredentials(stateRoot, errOut, "updating running MCPs")
+		clear(token)
+		if unlockErr != nil {
+			return fmt.Errorf("AACT is installed, but running MCPs were not updated: %w", unlockErr)
+		}
+		restartPassword = password
 	}
 	newExecutable, err := installedExecutablePathForVersionAtRoot(version, rootOverride)
 	if err != nil {
-		return fmt.Errorf("installed AACT %s but could not locate its executable: %w; daemon remains stopped", version, err)
+		return fmt.Errorf("AACT is installed, but running MCPs were not updated: %w", err)
 	}
-	if _, err := startDaemonForVersionLocked(newExecutable, version, stateRoot, password, apiListenAddress); err != nil {
-		return fmt.Errorf("installed AACT %s but failed to start its daemon: %w; installation remains active and the daemon remains stopped", version, err)
-	}
-	return nil
+	return restartMCPsUsingInstalledRelease(ctx, newExecutable, stateRoot, restartPassword, running, errOut)
 }
 
 type daemonTarget int

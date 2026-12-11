@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/vault"
 )
 
@@ -1929,4 +1930,29 @@ func cleanTestEnvironment(t *testing.T, environment []string, overrides ...strin
 		}
 	}
 	return result
+}
+
+func TestVersionInstallSucceedsWithoutDockerWhenNoMCPsAreConfigured(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a Unix shell")
+	}
+	binary, root, _, _, server := startVersionInstallFixture(t, "synthetic-no-docker-password", true, nil)
+	defer server.Close()
+	store, err := state.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InstallationID(); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "docker"), []byte("#!/bin/sh\necho 'Docker daemon unavailable' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(binary, "version", "install", "1.2.3")
+	command.Dir = t.TempDir()
+	command.Env = append(versionInstallEnvironment(t, root, server.URL+"/releases"), "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("upgrade without configured MCPs failed when Docker was unavailable: %v: %s", err, output)
+	}
 }
