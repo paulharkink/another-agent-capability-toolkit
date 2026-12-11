@@ -254,7 +254,7 @@ func (s *Service) loadInstance(ref config.InstanceRef) (catalog.Package, config.
 	}
 	instance, err := config.LoadInstance(s.Source.CapabilityPack(), p.ID, ref.Name)
 	if err == nil {
-		return p, instance, key, nil
+		return instance.WithVaultInputMappings(p), instance, key, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return p, instance, key, invalid(err)
@@ -408,6 +408,7 @@ func (s *Service) instanceValuesForPreview(p catalog.Package, pr config.Instance
 }
 
 func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr config.Instance, key state.Key, q InstanceRequest, allowIncomplete bool) (catalog.Package, config.Instance, map[string]any, map[string]any, error) {
+	p = pr.WithVaultInputMappings(p)
 	if p.InstanceMapping() == "shared" {
 		pr.Raw = withoutTargetInstanceInputs(p, pr.Raw)
 		policy := make(map[string]string, len(pr.InputPolicy))
@@ -442,7 +443,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	if err != nil {
 		return p, pr, nil, nil, err
 	}
-	bindings, _, err = resolveVaultInputBindings(key, p, bindings)
+	bindings, _, err = resolveVaultInputBindings(key, p, bindings, q.SharedApprovals)
 	if err != nil {
 		return p, pr, nil, nil, err
 	}
@@ -464,6 +465,9 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 	for _, definition := range p.Inputs {
 		if !vaultBackedInput(definition) {
 			continue
+		}
+		if definition.PrivateVaultFallback != nil && (bindings[definition.Name].SharedApproved || !definition.Shared) {
+			delete(saved, definition.Name)
 		}
 		selectedExternalSource := false
 		for _, mcpDefinition := range p.MCPDefinitions() {
@@ -562,6 +566,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 		return p, pr, nil, nil, invalid(err)
 	}
 	p.Inputs = inputDefs
+	p = pr.WithVaultInputMappings(p)
 	defaults = map[string]any{}
 	for _, def := range p.Inputs {
 		if def.Default != nil {
@@ -642,7 +647,7 @@ func (s *Service) instanceValuesWithIncompleteInputs(p catalog.Package, pr confi
 		}
 		return p, pr, nil, inherited, invalid(resolveErr)
 	}
-	p = resolvedPackage
+	p = pr.WithVaultInputMappings(resolvedPackage)
 	return p, pr, values, inherited, nil
 }
 
@@ -1005,7 +1010,7 @@ func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, 
 	if err != nil {
 		return preview, err
 	}
-	previewBindings, _, err = resolveVaultInputBindings(key, p, previewBindings)
+	previewBindings, _, err = resolveVaultInputBindings(key, p, previewBindings, q.SharedApprovals)
 	if err != nil {
 		return preview, err
 	}
@@ -1294,6 +1299,9 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	out.SavedApplicable = true
 	out.Changes = []state.Installation{}
 	out.Errors = []string{}
+	if q.InstallOnly {
+		q.SharedApprovals = nil
+	}
 	defer func() {
 		if err != nil && !ordinaryCancellation(err) {
 			out.Errors = append(out.Errors, err.Error())
@@ -2546,6 +2554,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 			err = e
 		}
 	case "start", "prepare", "authenticate":
+		q.SharedApprovals = nil
 		p, pr, values, _, e := s.instanceValues(p, pr, key, q)
 		if e != nil {
 			return out, e

@@ -137,6 +137,7 @@ type VaultInputBinding struct {
 	Path                string `json:"path"`
 	RequestedSharedPath string `json:"requested_shared_path,omitempty"`
 	SharedApproved      bool   `json:"shared_approved,omitempty"`
+	PackMapping         bool   `json:"pack_mapping,omitempty"`
 }
 
 func DefaultRoot(goos, home string, getenv func(string) string) string {

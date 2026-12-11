@@ -34,10 +34,11 @@ func (s *Service) sharedTargetSpecs(p catalog.Package) ([]mcp.SharedTarget, erro
 		if err != nil {
 			return nil, err
 		}
-		if err := s.ensurePrivateVaultBindings(key, definition); err != nil {
+		targetDefinition := target.WithVaultInputMappings(definition)
+		if err := s.ensurePrivateVaultBindings(key, targetDefinition); err != nil {
 			return nil, err
 		}
-		resolved, _, values, _, err := s.instanceValues(definition, target, key, InstanceRequest{})
+		resolved, _, values, _, err := s.instanceValues(targetDefinition, target, key, InstanceRequest{})
 		if err != nil {
 			return nil, fmt.Errorf("target %q: %w", target.Ref.Name, err)
 		}

@@ -70,6 +70,11 @@ Shared inputs request access; the user can approve or deny the requested shared 
 
 The `vault_path` value omits the capability or `shared` namespace. It contains slash-separated entry components followed by a field name; for a target input, `${target}` resolves to that target's name. At least an entry and a field are required. Empty components, `.` and `..`, backslashes, NUL characters, and the field name `Title` are rejected. Two capabilities can request the same shared entry and field by declaring the same relative shared path. A Capability cannot declare another Capability's private namespace: AACT supplies the private namespace itself. Shared access is disabled until the user enables it; its approval grants the entry, including its fields, rather than only an individual field.
 
+A [Capability Pack](capability-packs.md#vault-paths-for-pack-targets) can
+request sharing or choose a private Vault path for a declared input on one
+of its targets. This uses the same approval and resolved references as a
+shared request in the Capability manifest.
+
 ## Generator-backed tables
 
 The agreed behavior is an explicit scan action using the existing generator and current form inputs; a table combines discovered rows with saved editable values; and Save persists changes and updates the skill using the scan result already shown. A hidden repository remains configurable in AACT but is omitted from the generated map. Notes and Hide choices survive rediscovery and are associated with the repository on that machine, not a particular worktree.

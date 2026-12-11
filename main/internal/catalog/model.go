@@ -152,6 +152,10 @@ type Input struct {
 	Options        []Choice       `toml:"options" json:"options"`
 	OptionsFrom    string         `toml:"options_from" json:"options_from"`
 	VisibleWhen    map[string]any `toml:"visible_when" json:"visible_when"`
+
+	// PrivateVaultFallback holds the Capability's original path when the Pack
+	// overrides Vault storage. An empty path uses the normal private default.
+	PrivateVaultFallback *string `toml:"-" json:"-"`
 }
 type Choice struct {
 	Value          string `toml:"value" json:"value"`
