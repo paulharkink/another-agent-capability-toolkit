@@ -10,18 +10,21 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 	"maps"
+	"slices"
 	"strings"
 )
 
 func (s *Service) refreshRunningVaultAccess(ctx context.Context, p catalog.Package, key state.Key, previous map[string]state.VaultInputBinding) error {
-	hasShared := false
-	for _, input := range p.Inputs {
-		if input.Shared {
-			hasShared = true
-			break
-		}
+	if !p.HasMCP() {
+		return nil
 	}
-	if !hasShared || !p.HasMCP() {
+	updateAccess := slices.ContainsFunc(p.Inputs, func(input catalog.Input) bool {
+		return input.Shared || input.PrivateVaultFallback != nil
+	})
+	for _, binding := range previous {
+		updateAccess = updateAccess || binding.RequestedSharedPath != "" || binding.PackMapping
+	}
+	if !updateAccess {
 		return nil
 	}
 	instances, err := s.Options.Runtime.List(ctx)
@@ -147,15 +150,24 @@ func (s *Service) ensurePrivateVaultBindings(key state.Key, p catalog.Package, c
 
 func resolveVaultInputBindings(key state.Key, p catalog.Package, bindings map[string]state.VaultInputBinding, choices ...map[string]viewmodel.SharedInputApproval) (map[string]state.VaultInputBinding, bool, error) {
 	changed := false
-	type sharedInput struct{ name, privatePath, sharedPath string }
+	type sharedInput struct {
+		name, privatePath, sharedPath string
+		packMapping                   bool
+	}
 	groups := map[string][]sharedInput{}
 	for _, input := range p.Inputs {
 		if p.InstanceMapping() == "shared" && (input.Scope == "instance") != key.SharedInstance {
 			continue
 		}
-		if input.Type != "secret" && input.VaultPath == "" && !input.Shared {
+		previous, exists := bindings[input.Name]
+		if !vaultBackedInput(input) {
+			if previous.PackMapping {
+				delete(bindings, input.Name)
+				changed = true
+			}
 			continue
 		}
+		packMapping := input.PrivateVaultFallback != nil
 		name := key.Target
 		if key.SharedInstance {
 			name = p.ID
@@ -170,18 +182,21 @@ func resolveVaultInputBindings(key state.Key, p catalog.Package, bindings map[st
 				return nil, false, invalid(err)
 			}
 			entry := sharedPath[:strings.LastIndex(sharedPath, "/")]
-			groups[entry] = append(groups[entry], sharedInput{input.Name, privatePath, sharedPath})
+			groups[entry] = append(groups[entry], sharedInput{input.Name, privatePath, sharedPath, packMapping})
 			continue
 		}
-		if _, exists := bindings[input.Name]; exists {
+		if exists && !packMapping && !previous.PackMapping && previous.RequestedSharedPath == "" {
 			continue
 		}
 		path, err := config.ResolveVaultInputPath(p.ID, name, input, false, false)
 		if err != nil {
 			return nil, false, invalid(err)
 		}
-		bindings[input.Name] = state.VaultInputBinding{Path: path}
-		changed = true
+		binding := state.VaultInputBinding{Path: path, PackMapping: packMapping}
+		if !exists || previous != binding {
+			bindings[input.Name] = binding
+			changed = true
+		}
 	}
 	for _, inputs := range groups {
 		var selected *bool
@@ -212,7 +227,10 @@ func resolveVaultInputBindings(key state.Key, p catalog.Package, bindings map[st
 			allowed = *selected
 		}
 		for _, input := range inputs {
-			binding := state.VaultInputBinding{Path: input.privatePath, RequestedSharedPath: input.sharedPath, SharedApproved: allowed}
+			binding := state.VaultInputBinding{
+				Path: input.privatePath, RequestedSharedPath: input.sharedPath,
+				SharedApproved: allowed, PackMapping: input.packMapping,
+			}
 			if allowed {
 				binding.Path = input.sharedPath
 			}

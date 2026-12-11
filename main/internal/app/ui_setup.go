@@ -245,7 +245,7 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 			}
 		}
 		p, instance, values, _, err := s.instanceValuesForPreview(p, instance, key, InstanceRequest{
-			Ref: q.Ref, Inputs: inputOverrides, ActiveInputGroups: q.ActiveInputGroups, ResetInputs: q.ResetInputs,
+			Ref: q.Ref, Inputs: inputOverrides, ActiveInputGroups: q.ActiveInputGroups, ResetInputs: q.ResetInputs, SharedApprovals: q.SharedApprovals,
 		})
 		if err != nil {
 			return err
