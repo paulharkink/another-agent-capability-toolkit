@@ -604,7 +604,10 @@ func TestSetupStartedMCPRemainsManageableFromAnotherPack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := strings.Replace(string(contents), "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
+	// Exercise Windows-style checkouts on every platform.
+	contents = []byte(strings.ReplaceAll(strings.ReplaceAll(string(contents), "\r\n", "\n"), "\n", "\r\n"))
+	manifestText := strings.ReplaceAll(string(contents), "\r\n", "\n")
+	manifest := strings.Replace(manifestText, "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
 	manifest = strings.Replace(manifest, "container_port = 8080", "container_port = 8080\nhost_port_input = \"local_port\"", 1)
 	manifest = strings.Replace(manifest, "fields = [\"project\", \"enabled\"]", "fields = [\"project\", \"enabled\", \"local_port\"]", 1)
 	if err = os.WriteFile(path, []byte(manifest), 0600); err != nil {
@@ -708,7 +711,10 @@ func TestUpgradeReportsRunningReplacementWhenAgentRefreshFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := strings.Replace(string(contents), "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
+	// Exercise Windows-style checkouts on every platform.
+	contents = []byte(strings.ReplaceAll(strings.ReplaceAll(string(contents), "\r\n", "\n"), "\n", "\r\n"))
+	manifestText := strings.ReplaceAll(string(contents), "\r\n", "\n")
+	manifest := strings.Replace(manifestText, "[mcp]\n", "[[inputs]]\nname = \"local_port\"\nlabel = \"Local port\"\ntype = \"integer\"\nrequired = true\ndefault = 18871\n[mcp]\n", 1)
 	manifest = strings.Replace(manifest, "container_port = 8080", "container_port = 8080\nhost_port_input = \"local_port\"", 1)
 	manifest = strings.Replace(manifest, "fields = [\"project\", \"enabled\"]", "fields = [\"project\", \"enabled\", \"local_port\"]", 1)
 	if err = os.WriteFile(packagePath, []byte(manifest), 0600); err != nil {

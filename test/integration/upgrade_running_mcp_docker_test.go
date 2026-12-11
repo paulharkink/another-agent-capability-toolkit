@@ -170,7 +170,7 @@ ThreadingHTTPServer(('0.0.0.0',8765),H).serve_forever()
 		t.Fatal(err)
 	}
 	env := versionInstallEnvironment(t, root, releaseServer.URL+"/releases")
-	env = append(env, "AACT_VAULT_API_BIND_IP=0.0.0.0", "AACT_VAULT_HANDOFF_HELPER="+helper)
+	env = append(env, "AACT_VAULT_API_BIND_IP=", "AACT_VAULT_HANDOFF_HELPER="+helper)
 	pack := t.TempDir()
 	pkg := filepath.Join(pack, "fixture")
 	instanceRoot := filepath.Join(pack, "instances")
