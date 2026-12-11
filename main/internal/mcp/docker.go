@@ -609,11 +609,10 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		if namespace == "" {
 			namespace = k.ID()
 		}
-		entries := s.VaultEntryPaths
-		if needsEntries && len(entries) == 0 && k.Package != "" && k.Target != "" {
-			entries = [][]string{{k.Package, "target", k.Target}}
+		if needsEntries && len(s.VaultEntryPaths) == 0 && k.Package != "" && k.Target != "" {
+			s.VaultEntryPaths = [][]string{{k.Package, "target", k.Target}}
 		}
-		handoff, revoke, err := scopedIssuer.IssueContainerHandoffForEntries(namespace, entries, s.VaultInputPaths)
+		handoff, revoke, err := scopedIssuer.IssueContainerHandoffForEntries(namespace, s.VaultEntryPaths, s.VaultInputPaths)
 		if err != nil {
 			return Instance{}, fmt.Errorf("issue scoped vault token: %w", err)
 		}

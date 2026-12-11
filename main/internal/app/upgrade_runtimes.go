@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 )
 
@@ -46,8 +45,9 @@ func (s *Service) RestartRunningAfterUpgrade(ctx context.Context, captured []mcp
 			if err != nil {
 				return err
 			}
-			ref := config.InstanceRef{PackID: original.Key.Source, CapabilityID: original.Key.Package, Name: original.Key.Target}
-			pkg, _, key, err := svc.loadInstance(ref)
+			request := instanceRequestForStateKey(original.Key)
+			request.InstanceOnly = original.Key.SharedInstance
+			pkg, _, key, err := svc.loadRequestedInstance(ctx, request)
 			if err != nil {
 				return err
 			}
@@ -63,7 +63,7 @@ func (s *Service) RestartRunningAfterUpgrade(ctx context.Context, captured []mcp
 				return errors.New("instance identity no longer matches its saved capability")
 			}
 			ctx = context.WithValue(ctx, upgradeReplacementKey{}, original.ID)
-			result, err := svc.RunInstanceMCP(ctx, "start", InstanceRequest{Ref: ref}, mcpName)
+			result, err := svc.RunInstanceMCP(ctx, "start", request, mcpName)
 			if err != nil {
 				for _, instance := range result.Instances {
 					if instance.Status == "running" && instance.ID != original.ID {

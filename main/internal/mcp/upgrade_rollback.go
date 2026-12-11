@@ -17,18 +17,11 @@ func (r *Runtime) restoreUpgradeHandoff(ctx context.Context, key state.Key, spec
 	if namespace == "" {
 		return nil
 	}
-	issuer, ok := r.VaultTokenIssuer.(vault.ScopedContainerHandoffIssuer)
+	issuer, ok := r.VaultTokenIssuer.(vault.EntryContainerHandoffIssuer)
 	if !ok {
 		return errors.New("scoped vault handoff is unavailable")
 	}
-	names := make([]string, 0, len(spec.VaultSecretInputs))
-	for _, name := range spec.VaultSecretInputs {
-		names = append(names, name)
-	}
-	if len(names) == 0 {
-		names = append(names, vault.NoPrivateInputScope)
-	}
-	handoff, revoke, err := issuer.IssueContainerHandoffForPrivateInputs(namespace, names)
+	handoff, revoke, err := issuer.IssueContainerHandoffForEntries(namespace, spec.VaultEntryPaths, spec.VaultInputPaths)
 	if err != nil {
 		return err
 	}

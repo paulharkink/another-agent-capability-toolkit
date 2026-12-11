@@ -53,8 +53,12 @@ func (unavailablePolyrepoVault) EntryRevision([]string) (string, error) {
 
 func (r *polyrepoCapabilityRuntime) Start(_ context.Context, key state.Key, spec mcp.RunSpec) (mcp.Instance, error) {
 	r.specs = append(r.specs, spec)
-	for _, instance := range r.instances {
+	for i, instance := range r.instances {
 		if instance.Key == key {
+			if spec.ReplaceRunningID == instance.ID {
+				instance.ID = "upgraded-polyrepo-runtime"
+				r.instances[i] = instance
+			}
 			return instance, nil
 		}
 	}
@@ -262,6 +266,17 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 	}
 	if len(runtime.instances) != 1 || runtime.instances[0].ID != "isolated-polyrepo-runtime" {
 		t.Fatalf("targets did not share one runtime: %+v", runtime.instances)
+	}
+	running, err := runtime.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RestartRunningAfterUpgrade(ctx, running, nil); err != nil {
+		t.Fatalf("upgrade shared Polyrepo instance: %v", err)
+	}
+	upgraded, err := runtime.List(ctx)
+	if err != nil || len(upgraded) != 1 || upgraded[0].ID != "upgraded-polyrepo-runtime" {
+		t.Fatalf("expected one replacement runtime after upgrade: %+v %v", upgraded, err)
 	}
 	store.SetSecretBackend(unavailablePolyrepoVault{})
 	ref.Name = "wsl"
