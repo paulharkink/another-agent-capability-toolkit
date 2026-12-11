@@ -2,11 +2,11 @@
 
 ## Migrating Vault-backed inputs
 
-AACT stores configured inputs in native KeePass entries. Stop the AACT daemon
-and containers using its Vault before migrating, so they cannot change the
-Vault or instance configuration during the conversion. The standalone
-`aact-vault-migrate` executable in the release archive converts the former
-private-input records before the new AACT build uses them:
+AACT stores configured inputs in native KeePass entries. For the upgrade that
+introduces this layout, stop the AACT daemon and containers using its Vault
+before running the installer. Use the standalone `aact-vault-migrate`
+executable from the new release archive to convert the former private-input
+records, then install the new AACT build:
 
 ```sh
 path/to/aact-vault-migrate --state-root /path/to/aact-state --vault /path/to/aact-state/credentials.kdbx

@@ -936,6 +936,13 @@ func (s *Service) PreviewSharedInstance(ctx context.Context, capabilityID string
 	return s.previewLoadedInstance(ctx, InstanceRequest{Ref: pr.Ref, InstanceOnly: true}, p, pr, key)
 }
 
+func (s *Service) loadRequestedInstance(ctx context.Context, q InstanceRequest) (catalog.Package, config.Instance, state.Key, error) {
+	if q.InstanceOnly {
+		return s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+	}
+	return s.loadInstance(q.Ref)
+}
+
 func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, p catalog.Package, pr config.Instance, key state.Key) (viewmodel.SetupPreview, error) {
 	p, pr, values, inherited, err := s.instanceValuesForPreview(p, pr, key, q)
 	credentialState, credentialNote := s.credentialObservation(p, key)
@@ -1312,11 +1319,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	var key state.Key
 	var values map[string]any
 	if q.observedForeign == nil {
-		if q.InstanceOnly {
-			p, pr, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
-		} else {
-			p, pr, key, err = s.loadInstance(q.Ref)
-		}
+		p, pr, key, err = s.loadRequestedInstance(ctx, q)
 		if err != nil {
 			return out, err
 		}
@@ -2525,7 +2528,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 		out.Instances, err = s.Options.Runtime.List(ctx)
 		return out, err
 	}
-	p, pr, key, err := s.loadInstance(q.Ref)
+	p, pr, key, err := s.loadRequestedInstance(ctx, q)
 	if err != nil {
 		return out, err
 	}
