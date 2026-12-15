@@ -58,6 +58,7 @@ type groupProfileEdit struct {
 	Members []config.InstanceRef
 }
 type Model struct {
+	tableEdit                     *tableEditState
 	pendingSetupItemsField        string
 	pendingSetupItemsTouched      bool
 	capabilityInstances           map[string]viewmodel.CapabilityInstanceSnapshot
@@ -75,6 +76,7 @@ type Model struct {
 	groupProfileRetryOperation    bool
 	groupProfileConcurrentRetries int
 	creatingInstance              *config.InstanceRef
+	creatingTargetReturn          *targetCreationReturn
 	deletingInstance              *config.InstanceRef
 	home                          homeState
 	backend                       Backend
@@ -132,6 +134,13 @@ type Model struct {
 	unsavedExitFailure            bool
 	pending                       operation
 	management                    managementState
+}
+
+type targetCreationReturn struct {
+	workspace                    *workspaceState
+	form                         *forms.FormModel
+	preview                      *viewmodel.SetupPreview
+	destinationField, itemsField string
 }
 type operation struct{ action, source, packageID, agent, environment, target, mcp, profile string }
 type loadedMsg struct {
@@ -329,10 +338,22 @@ func (m *Model) handleSetupInputsSaved(msg setupInputsSavedMsg) tea.Cmd {
 			m.unsavedExitIntent = nil
 		}
 		m.output = "Could not save inputs: " + msg.err.Error()
+		if m.form != nil {
+			m.form.PrepareRetry(m.output)
+		}
 		return nil
 	}
 	if m.workspace != nil && m.workspace.Key == msg.key {
 		m.workspace.InputsSaved = true
+		if msg.tableSaved {
+			delete(m.workspace.DirtyTableSections, msg.tableSectionID)
+			m.workspace.TableDirty = len(m.workspace.DirtyTableSections) > 0
+			m.workspace.TableSectionID = ""
+			for section := range m.workspace.DirtyTableSections {
+				m.workspace.TableSectionID = section
+				break
+			}
+		}
 		m.workspace.SaveNotice = "Inputs saved successfully."
 		m.workspace.Draft = nil
 	}
@@ -340,8 +361,24 @@ func (m *Model) handleSetupInputsSaved(msg setupInputsSavedMsg) tea.Cmd {
 	m.pendingSetupField = msg.destinationField
 	m.output = "Inputs saved."
 	if m.form != nil {
+		if msg.tableSaved {
+			m.form.SetExternalDirty(m.workspace != nil && m.workspace.TableDirty)
+		}
 		m.form.ReopenAfterSave()
-		m.form.MarkClean()
+		if msg.savedFields != nil {
+			fields := msg.savedFields
+			if savedWithAttention {
+				fields = make([]string, 0, len(msg.savedFields))
+				for _, field := range msg.savedFields {
+					if field != msg.destinationField && field != m.pendingSetupItemsField {
+						fields = append(fields, field)
+					}
+				}
+			}
+			m.form.MarkFieldsClean(fields)
+		} else {
+			m.form.MarkClean()
+		}
 		m.configureWorkspaceForm(msg.preview)
 	}
 	if savedWithAttention {
@@ -357,6 +394,16 @@ func (m *Model) handleSetupInputsSaved(msg setupInputsSavedMsg) tea.Cmd {
 		return nil
 	}
 	if intent := m.unsavedExitIntent; intent != nil && intent.saveInputsOnly {
+		if m.workspace != nil && m.workspace.TableDirty && m.workspace.TableSectionID != "" {
+			workspaceID := strings.SplitN(m.workspace.TableSectionID, "\x00", 2)[0]
+			m.form.SelectSectionID(workspaceID)
+			m.workspace.SectionID = workspaceID
+			cmd := m.saveSetupInputs(m.form.Values(), m.manifestSaveAction(m.workspace.TableSectionID))
+			if cmd == nil {
+				m.unsavedExitIntent = nil
+			}
+			return cmd
+		}
 		m.unsavedExitIntent = nil
 		return m.finishUnsavedExit(intent)
 	}
@@ -431,6 +478,39 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	if saved, ok := msg.(setupInputsSavedMsg); ok {
 		return m, m.handleSetupInputsSaved(saved)
+	}
+	if m.tableEdit != nil && m.form != nil {
+		next, command := m.form.Update(msg)
+		m.form = next.(*forms.FormModel)
+		values, err := m.form.Result()
+		if errors.Is(err, forms.ErrNotSubmitted) {
+			return m, command
+		}
+		edit := m.tableEdit
+		m.tableEdit = nil
+		m.form = edit.parent
+		if err == nil {
+			m.workspace.TableDirty = true
+			m.workspace.TableSectionID = edit.resultKey
+			if m.workspace.DirtyTableSections == nil {
+				m.workspace.DirtyTableSections = map[string]bool{}
+			}
+			m.workspace.DirtyTableSections[edit.resultKey] = true
+			m.form.SetExternalDirty(true)
+			if m.workspace.TableEdits == nil {
+				m.workspace.TableEdits = map[string]map[string]map[string]any{}
+			}
+			if m.workspace.TableEdits[edit.tableID] == nil {
+				m.workspace.TableEdits[edit.tableID] = map[string]map[string]any{}
+			}
+			m.workspace.TableEdits[edit.tableID][edit.rowKey] = values
+			for name, value := range values {
+				edit.row[name] = value
+			}
+			m.refreshManifestTableSection(edit.sectionID)
+			m.output = "Row updated; save to apply changes."
+		}
+		return m, nil
 	}
 	if key, ok := msg.(tea.KeyPressMsg); ok {
 		stroke := key.String()
@@ -567,7 +647,99 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.selectAllComponents()
 		return m, nil
 	}
-	if action, ok := msg.(forms.ActionMsg); ok && m.workspace != nil && m.workspace.Active && action.SectionID == sectionInputsID {
+	if result, ok := msg.(setupGeneratorResultMsg); ok {
+		m.busy = false
+		if m.workspace == nil || m.workspace.Key != result.key || m.form == nil {
+			return m, nil
+		}
+		if result.err != nil {
+			m.output = "Could not scan: " + result.err.Error()
+			m.form.SetMessage(m.output)
+			return m, nil
+		}
+		if err := mergeManifestTableEdits(m.manifestResultTables(result.resultKey), result.generated, m.workspace.TableEdits); err != nil {
+			m.output = "Could not scan: " + err.Error()
+			m.form.SetMessage(m.output)
+			return m, nil
+		}
+		if m.workspace.GeneratedBySection == nil {
+			m.workspace.GeneratedBySection = map[string]map[string]any{}
+		}
+		if m.workspace.SkillBySection == nil {
+			m.workspace.SkillBySection = map[string]string{}
+		}
+		if m.workspace.DirtyTableSections == nil {
+			m.workspace.DirtyTableSections = map[string]bool{}
+		}
+		m.workspace.GeneratedBySection[result.resultKey] = result.generated
+		m.workspace.SkillBySection[result.resultKey] = result.skill
+		m.workspace.DirtyTableSections[result.resultKey] = true
+		m.workspace.TableDirty = true
+		m.workspace.TableSectionID = result.resultKey
+		m.form.SetExternalDirty(true)
+		m.refreshManifestTableSection(result.sectionID)
+		m.output = "Scan complete."
+		m.form.SetMessage(m.output)
+		return m, nil
+	}
+	if action, ok := msg.(forms.ActionMsg); ok && strings.HasPrefix(action.ID, "table-edit:") && m.workspace != nil && m.pendingSetup != nil && m.form != nil {
+		return m, m.openManifestTableRow(action.SectionID, action.ID)
+	}
+	if action, ok := msg.(forms.ActionMsg); ok && strings.HasPrefix(action.ID, "manifest:") && m.workspace != nil && m.form != nil && m.pendingSetup != nil && m.pendingSetup.UI != nil {
+		for _, definition := range m.pendingSetup.UI.Actions {
+			if "manifest:"+definition.ID != action.ID {
+				continue
+			}
+			if definition.Type == "run_generator" {
+				backend, ok := m.backend.(setupGeneratorBackend)
+				if !ok {
+					m.output = "Generator preview is unavailable."
+					return m, nil
+				}
+				if err := m.form.CommitPendingInput(); err != nil {
+					m.output = "Could not scan: " + err.Error()
+					return m, nil
+				}
+				values := m.form.Values()
+				inputs := make(map[string]any)
+				for _, input := range m.pendingSetup.Inputs {
+					if value, exists := values[input.Definition.Name]; exists {
+						inputs[input.Definition.Name] = value
+					}
+				}
+				request := viewmodel.SetupInstallRequest{SetupRequest: m.packInstanceRequest(m.pendingSetup.Key), Inputs: inputs, ActiveInputGroups: m.form.ActiveInputGroups(), GeneratedSkill: definition.Skill}
+				if m.workspace.Managed != nil && m.workspace.Managed.Key.SharedInstance && (action.SectionID == sectionInstanceSettingsID || strings.HasPrefix(action.SectionID, "manifest-section:")) {
+					request.InstanceOnly = true
+					request.Ref = m.workspace.InstanceRef
+					request.Ref.Name = m.workspace.Managed.Name
+				}
+				key, sectionID := m.workspace.Key, action.SectionID
+				resultKey := m.manifestResultKey(sectionID, definition.ID)
+				m.busy, m.action = true, "scan"
+				return m, func() tea.Msg {
+					generated, err := backend.UIScanCapabilityGenerator(m.ctx, request)
+					return setupGeneratorResultMsg{key: key, sectionID: sectionID, resultKey: resultKey, skill: definition.Skill, generated: generated, err: err}
+				}
+			}
+			if definition.Type == "save" {
+				if err := m.form.CommitPendingInput(); err != nil {
+					m.output = "Could not save: " + err.Error()
+					return m, nil
+				}
+				return m, m.saveSetupInputs(m.form.Values(), definition.ID)
+			}
+		}
+	}
+	if action, ok := msg.(forms.ActionMsg); ok && action.SectionID == "instance:create-target" && action.ID == "create-target" && m.workspace != nil && m.workspace.Managed != nil {
+		c, found := m.selectedCapability()
+		if !found {
+			return m, nil
+		}
+		m.creatingTargetReturn = &targetCreationReturn{workspace: m.workspace, form: m.form, preview: m.pendingSetup, destinationField: m.pendingSetupField, itemsField: m.pendingSetupItemsField}
+		m.openInstanceCreation(c)
+		return m, nil
+	}
+	if action, ok := msg.(forms.ActionMsg); ok && m.workspace != nil && m.workspace.Active && isInputSection(action.SectionID) {
 		if action.ID == "save-inputs" && m.form != nil {
 			if m.workspaceInputsReadOnly() {
 				m.output = runtimeManagedElsewhereReason
@@ -917,10 +1089,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.workspace.SectionID = m.form.SectionID()
 			m.workspace.Section = m.form.SectionTitle()
+			if m.workspace.Managed != nil && strings.HasPrefix(m.workspace.SectionID, "target:") {
+				name := strings.TrimSuffix(strings.TrimPrefix(m.workspace.SectionID, "target:"), ":shared")
+				if name != m.workspace.Key.Target {
+					if m.workspace.TableDirty {
+						requestedSection := m.workspace.SectionID
+						m.form.SelectSectionID(submittedSectionID)
+						m.workspace.SectionID = submittedSectionID
+						m.workspace.Section = m.form.SectionTitle()
+						guard := m.newUnsavedExit("switch-target")
+						guard.discard = func() tea.Cmd { return m.switchManagedTarget(name, requestedSection) }
+						m.unsavedExit = guard
+						return m, nil
+					}
+					return m, m.switchManagedTarget(name, m.workspace.SectionID)
+				}
+			}
 			inputsReadOnly := m.workspaceInputsReadOnly()
-			m.form.SetSubmitHidden(m.workspace.SectionID != sectionInputsID || inputsReadOnly)
-			m.form.SetCancelHidden(m.workspace.SectionID != sectionInputsID || inputsReadOnly)
-			m.form.SetTabThroughControls(m.workspace.SectionID == sectionInputsID && !inputsReadOnly)
+			m.form.SetSubmitHidden(!isInputSection(m.workspace.SectionID) || inputsReadOnly)
+			m.form.SetCancelHidden(!isInputSection(m.workspace.SectionID) || inputsReadOnly)
+			m.form.SetTabThroughControls(isInputSection(m.workspace.SectionID) && !inputsReadOnly)
 		}
 		m.refreshAgentAccessActions()
 		m.refreshComponentAvailability()
@@ -955,7 +1143,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
-		if !m.unsavedExitApplying && m.form != nil && m.workspace != nil && m.workspace.Active && submittedSectionID == sectionInputsID && m.pendingSetup != nil {
+		if !m.unsavedExitApplying && m.form != nil && m.workspace != nil && m.workspace.Active && isInputSection(submittedSectionID) && m.pendingSetup != nil {
 			return m, m.saveSetupInputs(values)
 		}
 		if !m.unsavedExitApplying {
@@ -966,6 +1154,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.management.FormOverlay = false
 		}
 		if errors.Is(e, picker.ErrCancelled) {
+			if m.creatingTargetReturn != nil {
+				previous := m.creatingTargetReturn
+				m.creatingTargetReturn = nil
+				m.creatingInstance = nil
+				m.workspace, m.form, m.pendingSetup = previous.workspace, previous.form, previous.preview
+				m.pendingSetupField, m.pendingSetupItemsField = previous.destinationField, previous.itemsField
+				m.management.FormOverlay = false
+				return m, nil
+			}
 			m.pendingRegistration = nil
 			m.pendingRegistrationRemoval = false
 			m.pendingSetup = nil
@@ -1094,9 +1291,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.load()
 	case instanceCreatedMsg:
+		m.busy = false
 		if msg.err != nil {
 			m.showOperationResult(operationMsg{origin: m.view, err: msg.err, step: "create instance"})
 			return m, nil
+		}
+		if m.creatingTargetReturn != nil {
+			previous := m.creatingTargetReturn
+			m.creatingTargetReturn = nil
+			group := *previous.workspace.Managed
+			group.Targets = append(append([]viewmodel.CapabilityInstance(nil), group.Targets...), viewmodel.CapabilityInstance{Ref: msg.ref, Key: state.Key{Source: msg.ref.PackID, Package: msg.ref.CapabilityID, Target: msg.ref.Name}})
+			cmd := m.openTargetWorkspace(viewmodel.SetupRequest{Ref: msg.ref}, "Overview")
+			if m.workspace != nil {
+				m.workspace.Managed = &group
+				m.workspace.SectionID = "target:" + msg.ref.Name
+				m.workspace.Section = "Target: " + msg.ref.Name
+			}
+			return m, cmd
+		}
+		if msg.shared {
+			m.output = "Created instance " + msg.ref.Name
+			return m, m.load()
 		}
 		return m, m.openTargetWorkspace(viewmodel.SetupRequest{Ref: msg.ref}, "Overview")
 	case setupPreviewMsg:
@@ -1116,7 +1331,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// preview is authoritative; refresh record-derived gates after adopting
 			// its complete key so Agent access and Runtime show the same state.
 			m.workspace.Installed = m.targetHasInstallRecord(msg.preview.Key)
-			m.workspace.RegisteredMCPs = m.targetRegisteredMCPs(msg.preview.Key)
 		}
 		if m.workspace != nil && m.workspace.SectionID == sectionInputsID && msg.preview.Configured {
 			m.workspace.Section = "Agent access"
@@ -1131,13 +1345,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.preview.Configured || (m.workspace != nil && m.workspace.Key == msg.preview.Key && m.workspace.Existing) {
 			title = name
 		}
-		if m.instanceMode() {
-			title += " · Instance " + msg.preview.Key.Target
+		if m.workspace != nil && m.workspace.Managed != nil {
+			title += " · Instance " + m.workspace.Managed.Name
+		} else if m.instanceMode() {
+			title += " · Target " + msg.preview.Key.Target
 		} else if msg.preview.MCP && strings.TrimSpace(msg.preview.Key.Environment) != "" && strings.TrimSpace(msg.preview.Key.Target) != "" && msg.preview.Key.Target != "default" {
 			title += " · " + msg.preview.Key.Environment + " / " + msg.preview.Key.Target
 		}
 		m.form.SetTitle(title)
-		m.form.SetContext("Instance: " + msg.preview.Key.Target)
+		if m.workspace != nil && m.workspace.Managed != nil {
+			m.form.SetContext("Instance: " + m.workspace.Managed.Name)
+		} else {
+			m.form.SetContext("Target: " + msg.preview.Key.Target)
+		}
 	case loadedMsg:
 		m.applyLoaded(msg)
 	case agentConfigMsg:
@@ -1311,7 +1531,6 @@ func (m *Model) applyLoaded(msg loadedMsg) {
 	m.capabilityInstances = msg.capabilityInstances
 	if m.workspace != nil && m.workspace.Active {
 		m.workspace.Installed = m.targetHasInstallRecord(m.workspace.Key)
-		m.workspace.RegisteredMCPs = m.targetRegisteredMCPs(m.workspace.Key)
 	}
 	m.catalog = msg.catalog
 	m.inventory = msg.inventory

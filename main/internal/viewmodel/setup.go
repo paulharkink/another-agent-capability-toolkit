@@ -8,11 +8,12 @@ import (
 )
 
 type SetupRequest struct {
-	Ref         config.ProfileRef
-	SourceID    string
-	PackageID   string
-	Environment string
-	Target      string
+	Ref          config.ProfileRef
+	InstanceOnly bool
+	SourceID     string
+	PackageID    string
+	Environment  string
+	Target       string
 }
 
 type SetupInput struct {
@@ -29,6 +30,8 @@ type SetupInput struct {
 	Editable          bool
 	Hidden            bool
 	HiddenChoices     []string
+	SharedPath        string
+	SharedApproved    bool
 }
 
 type SetupDestination struct {
@@ -42,6 +45,7 @@ type SetupDestination struct {
 }
 
 type SetupPreview struct {
+	SharedApprovalFields                       map[string]string
 	ItemFieldName                              string
 	PluginDefinitions                          []catalog.Plugin
 	InstancePath, InstanceTOML, InstanceOrigin string
@@ -58,6 +62,8 @@ type SetupPreview struct {
 	Configured                                        bool
 	MCP                                               bool
 	Sections                                          []catalog.Section
+	UI                                                *catalog.Presentation
+	TableEdits                                        map[string]map[string]map[string]any
 	HasManifestUI                                     bool
 	MCPDefinitions                                    []catalog.MCP
 	MCPDefinitionKeys                                 map[string]state.Key
@@ -73,12 +79,21 @@ type SetupInstallRequest struct {
 	DefaultSelection bool
 	SetupRequest
 	Inputs            map[string]any
+	Generated         map[string]any
+	GeneratedSkill    string
+	TableEdits        map[string]map[string]map[string]any
 	ActiveInputGroups map[string]string
+	SharedApprovals   map[string]SharedInputApproval
 	ResetInputs       []string
 	DestinationIDs    []string
 	Uninstall         bool
 	ExternalURL       string
 	ExternalURLs      map[string]string
+}
+
+type SharedInputApproval struct {
+	Path    string
+	Allowed bool
 }
 
 // SkillOnlyInstallRequest installs a capability with no configuration inputs

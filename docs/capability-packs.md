@@ -138,6 +138,44 @@ installation records describe achieved effects separately. **Create another
 profile** creates local state, with no new file in the pack. Promote a useful
 profile to your pack TOML yourself if colleagues should receive it.
 
+## Vault paths for Pack targets
+
+In a Pack's target TOML, `[aact.private_inputs]` and `[aact.shared_inputs]`
+choose the Vault location of existing inputs in v1 and v2 Capability
+manifests. Use each input's
+declared name and a relative path ending in a KeePass field name.
+
+```toml
+# environments/cluster-inspector/ota.toml
+[aact.shared_inputs]
+username = "logins/ns-ot/username"
+password = "logins/ns-ot/password"
+
+[aact.private_inputs]
+token = "cluster-tokens/ota/token"
+```
+
+```toml
+# environments/grafana-inspector/ot.toml
+[aact.shared_inputs]
+browser_username = "logins/ns-ot/username"
+browser_password = "logins/ns-ot/password"
+```
+
+Both targets request the same entry, `shared/logins/ns-ot`. The Cluster
+Inspector token resolves to `cluster-inspector/cluster-tokens/ota/token`.
+AACT supplies the namespace. Each input may appear in one table. A Pack
+can request sharing for an ordinary input or select a private path for an
+input that the Capability declared shared. The Capability still defines
+the input's name, type, scope, and how it is used.
+
+The shared request starts disabled. A user can approve it per target, with
+one choice for the fields of the same entry. On denial AACT uses the normal
+Capability-private path. A changed requested path needs a fresh approval.
+Saving records the resolved Vault paths and updates any affected active
+Vault grants. The TOML contains paths, while the actual values live in
+KeePass.
+
 ## Several skills and linked MCPs
 
 A `package.toml` can declare `[[skills]]` with `name`, definition-relative

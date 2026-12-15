@@ -12,8 +12,52 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/render"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 )
+
+// UIScanCapabilityGenerator runs the capability's declared generator against
+// the current form draft without saving the draft or installing a skill.
+func (s *Service) UIScanCapabilityGenerator(ctx context.Context, q viewmodel.SetupInstallRequest) (map[string]any, error) {
+	var p catalog.Package
+	var instance config.Instance
+	var key state.Key
+	var err error
+	if q.InstanceOnly {
+		p, instance, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+	} else {
+		p, instance, key, err = s.loadInstance(q.Ref)
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, instance, values, _, err := s.instanceValuesForPreview(p, instance, key, InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly, Inputs: q.Inputs, ActiveInputGroups: q.ActiveInputGroups})
+	if err != nil {
+		return nil, err
+	}
+	var selected *catalog.Skill
+	for _, skill := range p.SkillDefinitions() {
+		if skill.Name == q.GeneratedSkill || (q.GeneratedSkill == "" && len(p.SkillDefinitions()) == 1) {
+			copy := skill
+			selected = &copy
+			break
+		}
+	}
+	if selected == nil || selected.Generator == nil {
+		return nil, errors.New("selected skill has no generator")
+	}
+	p.Generator = selected.Generator
+	if selected.Source != "" {
+		p.Dir = selected.Source
+	}
+	staging, err := os.MkdirTemp("", "aact-generator-preview-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(staging)
+	return (&render.Generator{Executor: s.Options.Runner, OnStderr: s.Options.OnStderr}).GenerateProfile(ctx, p, values, instance, staging)
+}
 
 type operationProgressContextKey struct{}
 type operationProgressScopeContextKey struct{}
@@ -25,6 +69,15 @@ type savedInputsAttention struct {
 	cause  error
 	viewer string
 }
+
+// Some values may have been written, but a failed save restored the shared
+// access choice. Keep the form dirty so that choice can be retried.
+type unsavedInputsError struct{ cause error }
+
+func (e *unsavedInputsError) Error() string     { return e.cause.Error() }
+func (e *unsavedInputsError) Unwrap() error     { return e.cause }
+func (e *unsavedInputsError) InputsSaved() bool { return false }
+func (e *unsavedInputsError) ViewerURL() string { return "" }
 
 func (e *savedInputsAttention) Error() string {
 	message := "inputs saved; " + e.cause.Error()
@@ -139,19 +192,23 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 	if q.Ref.CapabilityID == "" || q.Ref.Name == "" {
 		return invalid(errors.New("instance reference (Capability Pack, capability, and instance) is required"))
 	}
-	return s.Store.WithLock(ctx, func() error {
-		p, instance, key, err := s.loadInstance(q.Ref)
+	return s.Store.WithLock(ctx, func() (result error) {
+		var p catalog.Package
+		var instance config.Instance
+		var key state.Key
+		var err error
+		if q.InstanceOnly {
+			p, instance, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+		} else {
+			p, instance, key, err = s.loadInstance(q.Ref)
+		}
 		if err != nil {
 			return err
 		}
 		if err := s.rejectForeignRuntimeMutation(ctx, key); err != nil {
 			return err
 		}
-		legacyAnswers, err := s.Store.Answers(key)
-		if err != nil {
-			return err
-		}
-		privateSecrets, err := s.Store.SecretInputs(key)
+		previousBindings, err := s.Store.VaultInputBindings(key)
 		if err != nil {
 			return err
 		}
@@ -159,38 +216,27 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 		for name, value := range q.Inputs {
 			inputOverrides[name] = value
 		}
-		resetRequested := make(map[string]bool, len(q.ResetInputs))
-		for _, name := range q.ResetInputs {
-			resetRequested[name] = true
-		}
 		resetSecrets := make([]string, 0)
 		secretValues := make(map[string]any)
 		for _, input := range p.Inputs {
-			if input.Type != "secret" {
+			if !vaultBackedInput(input) {
 				continue
 			}
 			if value, exists := inputOverrides[input.Name]; exists {
-				if text, isText := value.(string); isText && text == "" {
+				if text, isText := value.(string); input.Type == "secret" && isText && text == "" {
 					// Secret fields are deliberately blank in reopened forms. A
 					// blank is not a request to erase the privately stored value.
 					delete(inputOverrides, input.Name)
+				} else if text, isText := value.(string); input.Type != "secret" && isText && text == "" {
+					resetSecrets = append(resetSecrets, input.Name)
 				} else if value != nil {
 					secretValues[input.Name] = value
-				}
-			}
-			if !resetRequested[input.Name] {
-				if _, alreadyPrivate := privateSecrets[input.Name]; !alreadyPrivate {
-					if legacy, exists := legacyAnswers[input.Name]; exists && hasSecretValue(legacy) {
-						if _, submitted := secretValues[input.Name]; !submitted {
-							secretValues[input.Name] = legacy
-						}
-					}
 				}
 			}
 		}
 		for _, name := range q.ResetInputs {
 			for _, input := range p.Inputs {
-				if input.Name == name && input.Type == "secret" {
+				if input.Name == name && vaultBackedInput(input) {
 					resetSecrets = append(resetSecrets, name)
 					delete(inputOverrides, name)
 					delete(secretValues, name)
@@ -199,7 +245,7 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 			}
 		}
 		p, instance, values, _, err := s.instanceValuesForPreview(p, instance, key, InstanceRequest{
-			Ref: q.Ref, Inputs: inputOverrides, ActiveInputGroups: q.ActiveInputGroups, ResetInputs: q.ResetInputs,
+			Ref: q.Ref, Inputs: inputOverrides, ActiveInputGroups: q.ActiveInputGroups, ResetInputs: q.ResetInputs, SharedApprovals: q.SharedApprovals,
 		})
 		if err != nil {
 			return err
@@ -222,19 +268,63 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 		}
 		safe := make(map[string]any, len(values))
 		for _, input := range p.Inputs {
-			if input.Type == "secret" || reset[input.Name] {
+			if vaultBackedInput(input) || reset[input.Name] {
 				continue
 			}
 			if value, ok := values[input.Name]; ok {
 				safe[input.Name] = value
 			}
 		}
-		if err := s.Store.SaveSecretInputs(key, secretValues, resetSecrets); err != nil {
+		snapshot, err := s.snapshotVaultBindings(p, key)
+		if err != nil {
 			return err
 		}
-		if err := s.Store.SaveAnswersWithActiveInputGroups(key, safe, groups); err != nil {
+		bindingsCommitted := false
+		defer func() {
+			if result != nil && !bindingsCommitted {
+				changed, checkErr := s.vaultBindingsChanged(snapshot)
+				restoreErr := s.restoreVaultBindings(snapshot)
+				if restoreErr == nil {
+					restoreErr = s.refreshRunningVaultAccess(ctx, p, key, previousBindings)
+				}
+				result = errors.Join(result, checkErr, restoreErr)
+				if changed || checkErr != nil {
+					result = &unsavedInputsError{cause: result}
+				}
+			}
+		}()
+		if err := s.ensurePrivateVaultBindings(key, p, q.SharedApprovals); err != nil {
 			return err
 		}
+		if err := s.saveScopedSecrets(p, key, secretValues, resetSecrets); err != nil {
+			return err
+		}
+		if err := s.saveScopedAnswers(p, key, safe, groups); err != nil {
+			return err
+		}
+		if q.TableEdits != nil {
+			if err := s.Store.SaveTableEdits(key, q.TableEdits); err != nil {
+				return err
+			}
+		}
+		if q.Generated != nil && q.GeneratedSkill != "" {
+			if err := s.saveSkillReaderArtifact(ctx, p, instance, key, values, q.GeneratedSkill, q.Generated); err != nil {
+				return &savedInputsAttention{cause: fmt.Errorf("inputs were saved, but the skill reader artifact could not be updated: %w", err)}
+			}
+		} else {
+			for _, skill := range p.SkillDefinitions() {
+				if skill.Generator != nil || !s.hasSkillReader(p.ID, skill.Name) {
+					continue
+				}
+				if err := s.saveSkillReaderArtifact(ctx, p, instance, key, values, skill.Name, map[string]any{}); err != nil {
+					return &savedInputsAttention{cause: fmt.Errorf("inputs were saved, but the skill reader artifact could not be updated: %w", err)}
+				}
+			}
+		}
+		if err := s.refreshRunningVaultAccess(ctx, p, key, previousBindings); err != nil {
+			return fmt.Errorf("running Vault access could not be updated; shared access changes were not saved: %w", err)
+		}
+		bindingsCommitted = true
 		for _, definition := range p.MCPDefinitions() {
 			if definition.BrowserController == nil || len(definition.BrowserController.When) == 0 {
 				continue
@@ -347,10 +437,56 @@ func (s *Service) UIInstall(ctx context.Context, q viewmodel.SetupInstallRequest
 		q.ExternalURLs = map[string]string{definitions[0].Name: q.ExternalURL}
 	}
 	return s.ApplyInstance(ctx, InstanceRequest{
-		Ref: q.Ref, Inputs: q.Inputs, ActiveInputGroups: q.ActiveInputGroups,
+		Ref: q.Ref, Inputs: q.Inputs, ActiveInputGroups: q.ActiveInputGroups, SharedApprovals: q.SharedApprovals,
 		ResetInputs: q.ResetInputs, ItemIDs: q.ItemIDs, DefaultSelection: q.DefaultSelection, DestinationIDs: q.DestinationIDs,
 		Uninstall: q.Uninstall, ExternalURLs: q.ExternalURLs,
 	})
+}
+
+// UISaveInstanceSettings saves inputs and reconciles the selected agent
+// bindings without starting a stopped runtime.
+func (s *Service) UISaveInstanceSettings(ctx context.Context, q viewmodel.SetupInstallRequest) (viewmodel.OperationResult, error) {
+	result := viewmodel.OperationResult{SavedApplicable: true, Step: "save"}
+	if err := s.UISaveInputs(ctx, q); err != nil {
+		return result, err
+	}
+	result.Saved = true
+	if len(q.DestinationIDs) == 0 {
+		// Removing existing bindings is handled by the agent-only uninstall
+		// flow; an instance with no bindings requires no agent operation.
+		rows, err := s.Store.Installations()
+		if err != nil {
+			return result, err
+		}
+		var p catalog.Package
+		var key state.Key
+		if q.InstanceOnly {
+			p, _, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+		} else {
+			p, _, key, err = s.loadInstance(q.Ref)
+		}
+		if err != nil {
+			return result, err
+		}
+		installed := false
+		for _, row := range rows {
+			belongs := sameCapabilityKey(row.Key, key)
+			if p.InstanceMapping() == "shared" && row.Key.Source == key.Source && row.Key.Package == key.Package {
+				belongs = true
+			}
+			if belongs && row.AgentID != "" && row.AgentID != "docker" && row.Component != "runtime" {
+				installed = true
+				break
+			}
+		}
+		if !installed {
+			return result, nil
+		}
+		q.Uninstall = true
+	}
+	result, err := s.UIInstallAgents(ctx, q)
+	result.SavedApplicable, result.Saved = true, true
+	return result, err
 }
 
 // UIInstallAgents installs agent bindings without saving inputs or starting
@@ -367,16 +503,21 @@ func (s *Service) UIInstallAgents(ctx context.Context, q viewmodel.SetupInstallR
 	if err != nil {
 		return viewmodel.OperationResult{}, err
 	}
-	if parent, runtimes, observed, observeErr := s.observedForeignInstall(ctx, p, q.Ref.Name, q.Environment); observeErr != nil {
+	if parent, runtimes, observed, observeErr := s.observedForeignInstall(ctx, p, q.Ref.Name, q.Environment); !q.InstanceOnly && observeErr != nil {
 		return viewmodel.OperationResult{}, observeErr
-	} else if observed {
+	} else if !q.InstanceOnly && observed {
 		return s.ApplyInstance(ctx, InstanceRequest{
 			Ref: q.Ref, ItemIDs: q.ItemIDs, DestinationIDs: q.DestinationIDs,
 			Uninstall: q.Uninstall, InstallOnly: true,
 			observedForeign: &observedForeignAgentInstall{Parent: parent, Runtimes: runtimes},
 		})
 	}
-	p, _, key, err := s.loadInstance(q.Ref)
+	var key state.Key
+	if q.InstanceOnly {
+		p, _, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+	} else {
+		p, _, key, err = s.loadInstance(q.Ref)
+	}
 	if err != nil {
 		return viewmodel.OperationResult{}, err
 	}
@@ -407,7 +548,8 @@ func (s *Service) UIInstallAgents(ctx context.Context, q viewmodel.SetupInstallR
 		}
 	}
 	return s.ApplyInstance(ctx, InstanceRequest{
-		Ref: q.Ref, Inputs: secrets, ActiveInputGroups: groups,
+		Ref: q.Ref, InstanceOnly: q.InstanceOnly, Inputs: secrets, ActiveInputGroups: groups,
+		Generated: q.Generated, GeneratedSkill: q.GeneratedSkill,
 		ItemIDs: q.ItemIDs, DefaultSelection: q.DefaultSelection, DestinationIDs: q.DestinationIDs,
 		Uninstall: q.Uninstall, ExternalURLs: externalURLs, InstallOnly: true,
 	})
@@ -468,7 +610,7 @@ func defaultSkillInstanceRef(s *Service, packID, capabilityID string) (config.In
 	if err != nil {
 		return config.InstanceRef{}, err
 	}
-	if !p.HasSkill() || p.HasMCP() || len(p.Inputs) != 0 || len(p.Plugins) != 0 {
+	if !p.HasSkill() || p.HasMCP() || len(p.Inputs) != 0 || len(p.Plugins) != 0 || p.InstanceMapping() == "shared" {
 		return config.InstanceRef{}, invalid(errors.New("default instance compatibility applies only to a zero-input skill capability"))
 	}
 	return config.InstanceRef{PackID: packID, CapabilityID: capabilityID, Name: "default"}, nil

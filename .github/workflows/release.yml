@@ -194,6 +194,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.prepare-release.outputs.version }}"
+          scripts/build-polyrepo-binaries.sh packages/polyrepo/container/bin "$version"
+          cp LICENSE THIRD_PARTY_NOTICES.md packages/polyrepo/container/
           mkdir -p image-digests/amd64
           builds="$(go run ./main/cmd/mcp-release-builds -root . -version "$version")"
           while IFS=$'\t' read -r package profile context release_image; do
@@ -305,6 +307,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.prepare-release.outputs.version }}"
+          scripts/build-polyrepo-binaries.sh packages/polyrepo/container/bin "$version"
+          cp LICENSE THIRD_PARTY_NOTICES.md packages/polyrepo/container/
           mkdir -p image-digests/arm64
           builds="$(go run ./main/cmd/mcp-release-builds -root . -version "$version")"
           while IFS=$'\t' read -r package profile context release_image; do

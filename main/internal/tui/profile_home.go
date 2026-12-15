@@ -16,6 +16,12 @@ type capabilityInstancesBackend interface {
 	UICapabilityInstances(context.Context) (map[string]viewmodel.CapabilityInstanceSnapshot, error)
 	UICreateInstance(context.Context, config.InstanceRef) error
 }
+type sharedInstanceCreateBackend interface {
+	CreateSharedInstance(context.Context, string) error
+}
+type sharedInstancePreviewBackend interface {
+	PreviewSharedInstance(context.Context, string) (viewmodel.SetupPreview, error)
+}
 type capabilityProfilesBackend interface {
 	UICapabilityProfiles(context.Context) (map[string]viewmodel.CapabilityInstanceSnapshot, error)
 	UICreateProfile(context.Context, config.InstanceRef) error
@@ -32,8 +38,9 @@ type packSettingsBackend interface {
 	PackSettings(context.Context) (map[string]string, error)
 }
 type instanceCreatedMsg struct {
-	ref config.InstanceRef
-	err error
+	ref    config.InstanceRef
+	err    error
+	shared bool
 }
 type instanceRemovalBackend interface {
 	UIRemoveInstance(context.Context, config.InstanceRef) (viewmodel.OperationResult, error)
@@ -135,8 +142,12 @@ func (m *Model) openInstanceCreation(c CapabilityRow) {
 	m.pendingSetup = nil
 	m.home.Modal = nil
 	m.management.FormOverlay = true
-	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: "Instance name", Type: "string", Required: true, Regex: "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"}}, nil)
-	m.form.SetTitle("New instance · " + c.Name)
+	label, title := "Instance name", "New instance"
+	if m.creatingTargetReturn != nil {
+		label, title = "Target name", "New target"
+	}
+	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: label, Type: "string", Required: true, Regex: "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"}}, nil)
+	m.form.SetTitle(title + " · " + c.Name)
 	if _, _, width, height, ok := managementFormOverlayBounds(m.width, m.height); ok {
 		m.form.Update(tea.WindowSizeMsg{Width: width, Height: height})
 	}

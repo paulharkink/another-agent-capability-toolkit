@@ -340,7 +340,7 @@ func IssueContainerToken(info DaemonInfo, controlToken []byte, namespace string)
 	return result.Token, nil
 }
 
-func IssueContainerPrivateInputToken(info DaemonInfo, controlToken []byte, namespace string, names []string) (string, error) {
+func IssueContainerEntryToken(info DaemonInfo, controlToken []byte, namespace string, entries [][]string, inputs ...map[string]string) (string, error) {
 	if err := validateInstanceNamespace(namespace); err != nil {
 		return "", err
 	}
@@ -348,13 +348,28 @@ func IssueContainerPrivateInputToken(info DaemonInfo, controlToken []byte, names
 		Token string `json:"token"`
 	}
 	request := struct {
-		Namespace string   `json:"namespace"`
-		Inputs    []string `json:"inputs"`
-	}{Namespace: namespace, Inputs: names}
-	if err := controlRequest(info, string(controlToken), http.MethodPost, "/tokens/private-inputs", request, &result); err != nil {
+		Namespace string            `json:"namespace"`
+		Entries   [][]string        `json:"entries"`
+		Inputs    map[string]string `json:"inputs,omitempty"`
+	}{Namespace: namespace, Entries: entries}
+	if len(inputs) > 0 {
+		request.Inputs = inputs[0]
+	}
+	if err := controlRequest(info, string(controlToken), http.MethodPost, "/tokens/entries", request, &result); err != nil {
 		return "", err
 	}
 	return result.Token, nil
+}
+
+func UpdateContainerEntryAccess(info DaemonInfo, controlToken []byte, container string, entries [][]string, inputs map[string]string) error {
+	if container == "" || strings.Contains(container, "/") {
+		return errors.New("invalid container ID")
+	}
+	request := struct {
+		Entries [][]string        `json:"entries"`
+		Inputs  map[string]string `json:"inputs"`
+	}{entries, inputs}
+	return controlRequest(info, string(controlToken), http.MethodPut, "/tokens/containers/"+container+"/entries", request, nil)
 }
 
 func RevokeContainerToken(info DaemonInfo, controlToken []byte, token string) error {
@@ -482,17 +497,17 @@ func (s *Store) EnsureContainerAPIReachable() error {
 }
 
 func (s *Store) IssueContainerHandoff(namespace string) (ContainerHandoff, func() error, error) {
-	return s.issueContainerHandoff(namespace, nil)
+	return s.issueContainerHandoff(namespace, nil, nil)
 }
 
-func (s *Store) IssueContainerHandoffForPrivateInputs(namespace string, names []string) (ContainerHandoff, func() error, error) {
-	if len(names) == 0 {
-		return ContainerHandoff{}, nil, errors.New("at least one private input name is required")
+func (s *Store) IssueContainerHandoffForEntries(namespace string, entries [][]string, inputs map[string]string) (ContainerHandoff, func() error, error) {
+	if entries == nil {
+		entries = [][]string{}
 	}
-	return s.issueContainerHandoff(namespace, names)
+	return s.issueContainerHandoff(namespace, entries, inputs)
 }
 
-func (s *Store) issueContainerHandoff(namespace string, privateInputs []string) (ContainerHandoff, func() error, error) {
+func (s *Store) issueContainerHandoff(namespace string, entries [][]string, inputs map[string]string) (ContainerHandoff, func() error, error) {
 	if err := s.EnsureContainerAPIReachable(); err != nil {
 		return ContainerHandoff{}, nil, err
 	}
@@ -507,8 +522,8 @@ func (s *Store) issueContainerHandoff(namespace string, privateInputs []string) 
 	defer clear(controlToken)
 	var token string
 	var err error
-	if len(privateInputs) > 0 {
-		token, err = IssueContainerPrivateInputToken(info, controlToken, namespace, privateInputs)
+	if entries != nil {
+		token, err = IssueContainerEntryToken(info, controlToken, namespace, entries, inputs)
 	} else {
 		token, err = IssueContainerToken(info, controlToken, namespace)
 	}
@@ -559,6 +574,19 @@ func (s *Store) BindContainerHandoffWithLabel(containerID, token, label string) 
 	s.mu.Unlock()
 	defer clear(controlToken)
 	return BindContainerTokenWithLabel(info, controlToken, containerID, token, label)
+}
+
+func (s *Store) UpdateContainerEntryAccess(container string, entries [][]string, inputs map[string]string) error {
+	s.mu.Lock()
+	if s.daemonInfo == nil || len(s.controlToken) == 0 {
+		s.mu.Unlock()
+		return errors.New("vault daemon is not configured for container handoff")
+	}
+	info := *s.daemonInfo
+	controlToken := append([]byte(nil), s.controlToken...)
+	s.mu.Unlock()
+	defer clear(controlToken)
+	return UpdateContainerEntryAccess(info, controlToken, container, entries, inputs)
 }
 
 func (s *Store) RevokeContainerHandoff(namespace, containerID string) error {
@@ -1093,16 +1121,17 @@ func controlHandler(api *API, token string, stop context.CancelFunc, network *ap
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"token": issued})
-		case r.URL.Path == "/tokens/private-inputs" && r.Method == http.MethodPost:
+		case r.URL.Path == "/tokens/entries" && r.Method == http.MethodPost:
 			var request struct {
-				Namespace string   `json:"namespace"`
-				Inputs    []string `json:"inputs"`
+				Namespace string            `json:"namespace"`
+				Entries   [][]string        `json:"entries"`
+				Inputs    map[string]string `json:"inputs"`
 			}
 			if err := decodeControlJSON(w, r, &request); err != nil {
 				http.Error(w, "invalid request", http.StatusBadRequest)
 				return
 			}
-			issued, err := api.IssuePrivateInputToken(request.Namespace, request.Inputs)
+			issued, err := api.IssueEntryTokenForInputs(request.Namespace, request.Entries, request.Inputs)
 			if err != nil {
 				http.Error(w, "cannot issue scoped token", http.StatusBadRequest)
 				return
@@ -1139,6 +1168,21 @@ func controlHandler(api *API, token string, stop context.CancelFunc, network *ap
 			}
 			if err := api.RevokeTokensForContainer(request.Namespace, containerID); err != nil {
 				http.Error(w, "cannot revoke container tokens", http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/tokens/containers/") && strings.HasSuffix(r.URL.Path, "/entries") && r.Method == http.MethodPut:
+			container := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tokens/containers/"), "/entries")
+			var request struct {
+				Entries [][]string        `json:"entries"`
+				Inputs  map[string]string `json:"inputs"`
+			}
+			if err := decodeControlJSON(w, r, &request); err != nil {
+				http.Error(w, "invalid request", http.StatusBadRequest)
+				return
+			}
+			if err := api.UpdateContainerEntryAccess(container, request.Entries, request.Inputs); err != nil {
+				http.Error(w, "cannot update entry access", http.StatusBadRequest)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
