@@ -131,9 +131,16 @@ func bundledVaultHandoffHelper(arch string) string {
 func (r *Runtime) resolveVaultHandoffHelper(ctx context.Context, image string) (string, error) {
 	path := r.VaultHandoffHelperPath
 	if path == "" {
-		output, err := r.run(ctx, []string{"image", "inspect", "--format", "{{.Architecture}}", image})
+		inspectArgs := []string{"image", "inspect", "--format", "{{.Architecture}}", image}
+		output, err, diagnostics := r.runCapture(ctx, inspectArgs, false)
+		if err != nil && strings.HasPrefix(strings.TrimSpace(string(diagnostics)), "Error response from daemon: No such image:") {
+			if _, pullErr := r.run(ctx, []string{"pull", image}); pullErr != nil {
+				return "", fmt.Errorf("pull image for vault handoff: %w", pullErr)
+			}
+			output, err, diagnostics = r.runCapture(ctx, inspectArgs, false)
+		}
 		if err != nil {
-			return "", fmt.Errorf("vault handoff requires image architecture inspection; pull the image first: %w", err)
+			return "", fmt.Errorf("vault handoff requires image architecture inspection: %w", dockerCommandError("image", err, diagnostics))
 		}
 		arch := strings.TrimSpace(string(output))
 		if arch != "amd64" && arch != "arm64" {
