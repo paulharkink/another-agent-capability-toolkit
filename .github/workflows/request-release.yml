@@ -12,6 +12,7 @@ on:
 permissions:
   contents: write
   actions: write
+  checks: read
 
 concurrency:
   group: request-release

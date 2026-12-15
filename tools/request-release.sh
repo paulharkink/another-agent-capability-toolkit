@@ -54,7 +54,16 @@ git tag -a "$tag" -m "Release $tag"
 # Updating both refs atomically leaves neither on the remote if main moved or
 # another release already published this tag.
 git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
-if ! gh workflow run release.yml --repo "$repository" --ref "$tag"; then
-  echo "Failed to start publication for $tag; retry the existing tag using the recovery procedure in docs/releasing.md." >&2
+if ! run_id=$(gh api --method POST "repos/$repository/actions/workflows/release.yml/dispatches" \
+  -f "ref=$tag" -F return_run_details=true --jq '.workflow_run_id'); then
+  echo "Could not confirm publication dispatch for $tag; inspect GitHub Actions before retrying the existing tag using docs/releasing.md." >&2
+  exit 1
+fi
+if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+  echo "Publication was dispatched for $tag but its run ID was not returned; inspect GitHub Actions before retrying." >&2
+  exit 1
+fi
+if ! gh run watch "$run_id" --repo "$repository" --exit-status; then
+  echo "Publication for $tag failed or could not be monitored; inspect run $run_id and the recovery procedure in docs/releasing.md." >&2
   exit 1
 fi
