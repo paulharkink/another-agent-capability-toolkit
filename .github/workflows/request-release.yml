@@ -1,46 +1,33 @@
-name: Request release
+name: Release labeled pull request
 
 on:
-  workflow_dispatch:
-    inputs:
-      bump:
-        description: Version component to increment
-        required: true
-        type: choice
-        options: [patch, minor, major]
+  pull_request_target:
+    types: [closed]
+    branches: [main]
 
 permissions:
-  contents: write
+  contents: read
   actions: write
   checks: read
 
-concurrency:
-  group: request-release
-  cancel-in-progress: false
-
 jobs:
-  prepare:
+  request:
+    if: >-
+      github.event.pull_request.merged == true &&
+      contains(join(github.event.pull_request.labels.*.name, ','), 'release:')
     runs-on: ubuntu-latest
+    concurrency:
+      group: aact-release-requests
+      queue: max
     steps:
-      - name: Require main
-        if: github.ref != 'refs/heads/main'
-        run: |
-          echo 'Request release must run from main.' >&2
-          exit 1
+      # Only use trusted code already on main; never execute the PR head.
       - uses: actions/checkout@v4
         with:
           ref: main
-          fetch-depth: 0
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Create and publish the release request
+      - name: Request and monitor publication
         env:
-          BUMP: ${{ inputs.bump }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(go run github.com/caarlos0/svu/v3@v3.4.1 "$BUMP")
-          ./tools/request-release.sh "${version#v}"
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: printf '%s' "$LABELS_JSON" | ./tools/dispatch-release.sh "$PR_NUMBER"

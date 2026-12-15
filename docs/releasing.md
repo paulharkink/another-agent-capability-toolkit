@@ -1,37 +1,39 @@
 # Releasing AACT
 
-Use the repository's automated release workflow. Do not create or push version
-tags manually or open a release PR.
+Release a reviewed change by adding exactly one of `release:patch`,
+`release:minor`, or `release:major` to its pull request before merging it into
+`main`. A merged pull request without a release label does not request a release.
+Conflicting or unknown `release:` labels fail the request. The label authorizes
+the workflow to update the README version on `main` and publish that release.
 
-1. Finish and review the feature PRs that belong in the release and merge them
-   to `main` with the maintainer's explicit approval.
-2. Run **Request release** on `main` and choose a patch, minor, or major bump.
-   A release request explicitly authorizes this workflow to commit its README
-   version update directly to `main`, create the matching tag, and start
-   publication. The workflow verifies both README install commands, commits the
-   update, and atomically pushes the commit and tag. If `main` advances or the
-   tag already exists, neither ref is pushed; start a fresh request after
-   checking the remote state. The request remains running until publication
-   finishes and reports failure if publication fails or cannot be monitored.
-   Another request is held while this one is running; if it fails or is
-   canceled, a queued request can start immediately.
-3. Check **Build and publish release artifacts**. It runs the
-   Go tests and GoReleaser validation, builds and publishes the multi-platform
-   MCP images, assembles their manifests, and publishes the GitHub release
-   assets. Confirm the workflow succeeded and verify the release assets and
-   image tags before reporting the release complete. If monitoring is canceled
-   or fails, inspect the publication run: it may still be running even though
-   the request has ended. Recover any failed publication before requesting
-   another release.
+The labeled merge starts **Release labeled pull request**, which requests and
+monitors **Build and publish release artifacts**. Release requests are queued;
+each new release uses the latest `main` when publication starts. The workflow
+calculates the version from existing tags and records the requesting PR in the
+README version commit. Replaying a completed request does not create another
+release. If `main` advances while its version commit is being pushed, the push
+fails; retry from the latest `main`.
 
-The README points at the new version from the time the commit is pushed, before
-publication finishes. The tag must point to `main` after the feature PRs have
-been merged. If dispatch or monitoring fails after the tag was pushed, inspect
-GitHub Actions first: publication may still be running. When no publication
-run is active and publication did not start or has failed, rerun **Build and
-publish release artifacts** from `main` with `release_tag` set to the existing
-tag (for example, `v0.8.3`). Leave `publish_assets_only` off to retry image and
-release publication. If the required public multi-platform
-images already exist and only GitHub release assets need publishing, set
-`publish_assets_only` to `true`; that path verifies the existing images before
-publishing the assets. Do not create a replacement tag.
+Publication tests the source, validates the archives, and builds and publishes
+multi-platform MCP images before GoReleaser uploads the release assets. The
+version tag used for builds is local to the runners. GoReleaser publishes the
+GitHub release and creates its remote tag only after the release assets have
+been uploaded. Confirm the workflow succeeded and verify the release assets and
+image tags before reporting the release complete.
+
+The README points at the new version from the time its commit is pushed, before
+publication finishes. Versioned container images can also appear before the
+GitHub release is published. If publication fails before the remote tag exists,
+rerun the failed **Build and publish release artifacts** run for the same PR;
+it reuses that PR's prepared version and exact source commit so partially
+published images cannot change. A new release
+request is rejected while a different prepared version is unpublished. If a
+monitoring request is canceled or cannot confirm dispatch, inspect GitHub
+Actions before retrying: publication may still be running.
+
+For an existing tag whose publication failed, rerun **Build and publish release
+artifacts** from `main` with `release_tag` set to that existing tag. Leave
+`publish_assets_only` off to retry image and release publication. If the required
+public multi-platform images already exist and only GitHub release assets need
+publishing, set `publish_assets_only` to `true`; that path verifies the existing
+images before publishing the assets. Do not create a replacement tag.

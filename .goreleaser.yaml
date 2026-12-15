@@ -135,6 +135,9 @@ snapshot:
   version_template: '{{ incpatch .Env.AACT_RELEASE_IMAGE_VERSION }}-SNAPSHOT-{{ .Env.AACT_SNAPSHOT_BRANCH }}'
 
 release:
+  # When a tag exists only locally, GitHub creates it at this exact commit
+  # after GoReleaser finishes uploading the release artifacts.
+  target_commitish: '{{ .Commit }}'
   extra_files:
     - glob: install.sh
     - glob: install.ps1
