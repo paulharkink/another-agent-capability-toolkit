@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
             if [[ "$EVENT_REF_TYPE" == tag && -z "$RELEASE_TAG_INPUT" ]]; then
-              # tag-release.yml dispatches this workflow on the freshly created tag.
+              # request-release.yml dispatches this workflow on the freshly created tag.
               tag="$EVENT_REF_NAME"
             elif [[ "$EVENT_REF_TYPE" == branch && "$EVENT_REF_NAME" == main && -n "$RELEASE_TAG_INPUT" ]]; then
               # Recovery dispatches run the current workflow from main against an existing tag.
