@@ -5,6 +5,14 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      bump:
+        description: Release bump from a merged labeled pull request
+        required: false
+        type: string
+      request_pr:
+        description: Merged pull request requesting this release
+        required: false
+        type: string
       release_tag:
         description: Existing version tag to publish (dispatch from main only)
         required: false
@@ -18,65 +26,147 @@ on:
 permissions:
   contents: read
 
+# All release paths, including recovery, share one publication queue.
+concurrency:
+  group: aact-release-publication
+  queue: max
+
 jobs:
   prepare-release:
     if: >-
       (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && inputs.release_tag == '') ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == 'main' && inputs.release_tag != '')
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && inputs.release_tag == '' && inputs.bump == '') ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == 'main' && ((inputs.release_tag != '' && inputs.bump == '') || (inputs.release_tag == '' && inputs.bump != '')))
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
     outputs:
       tag: ${{ steps.resolve-release.outputs.tag }}
       version: ${{ steps.resolve-release.outputs.version }}
       source_commit: ${{ steps.resolve-release.outputs.source_commit }}
+      new_release: ${{ steps.resolve-release.outputs.new_release }}
+      already_published: ${{ steps.resolve-release.outputs.already_published }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.bump != '' && 'main' || github.workflow_sha }}
           fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Resolve and validate release source
         id: resolve-release
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+          RELEASE_BUMP: ${{ inputs.bump }}
+          RELEASE_PR: ${{ inputs.request_pr }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF_TYPE: ${{ github.ref_type }}
           EVENT_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-            if [[ "$EVENT_REF_TYPE" == tag && -z "$RELEASE_TAG_INPUT" ]]; then
-              # tag-release.yml dispatches this workflow on the freshly created tag.
-              tag="$EVENT_REF_NAME"
-            elif [[ "$EVENT_REF_TYPE" == branch && "$EVENT_REF_NAME" == main && -n "$RELEASE_TAG_INPUT" ]]; then
-              # Recovery dispatches run the current workflow from main against an existing tag.
-              tag="$RELEASE_TAG_INPUT"
-            else
-              echo 'Manual release dispatch must run on a version tag without release_tag, or from main with release_tag.' >&2
+          new_release=false
+          already_published=false
+          if [[ -n "$RELEASE_BUMP" ]]; then
+            if [[ "$EVENT_NAME" != workflow_dispatch || "$EVENT_REF_TYPE" != branch || "$EVENT_REF_NAME" != main || -n "$RELEASE_TAG_INPUT" ]]; then
+              echo 'A new release must be requested on main with a bump and no existing tag.' >&2
               exit 1
             fi
+            case "$RELEASE_BUMP" in patch|minor|major) ;; *) echo 'Invalid release bump.' >&2; exit 1 ;; esac
+            if [[ ! "$RELEASE_PR" =~ ^[1-9][0-9]*$ ]]; then
+              echo 'A new release must identify its merged pull request.' >&2
+              exit 1
+            fi
+            pr=$(gh pr view "$RELEASE_PR" --repo "$GITHUB_REPOSITORY" --json state,baseRefName,labels)
+            if ! jq -e '.state == "MERGED" and .baseRefName == "main"' <<<"$pr" >/dev/null; then
+              echo 'The release request must identify a pull request merged into main.' >&2
+              exit 1
+            fi
+            selected_bump=$(jq -c '[.labels[].name]' <<<"$pr" | ./tools/release-label.sh)
+            if [[ "$selected_bump" != "$RELEASE_BUMP" ]]; then
+              echo 'The pull request release label no longer matches the request.' >&2
+              exit 1
+            fi
+            request_state=$(./tools/release-request-state.sh "$RELEASE_PR")
+            case "$request_state" in
+              'published '*)
+                tag="${request_state#published }"
+                source_commit=$(git rev-parse "refs/tags/$tag^{commit}")
+                git checkout --detach "$source_commit"
+                already_published=true
+                echo "PR $RELEASE_PR already published $tag; no additional release will be created."
+                ;;
+              'pending '*|new)
+                published_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+                if [[ ! "$published_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo "Invalid latest published release tag: $published_tag" >&2
+                  exit 1
+                fi
+                if [[ "$request_state" == new ]]; then
+                  tag=$(go run github.com/caarlos0/svu/v3@v3.4.1 "$RELEASE_BUMP")
+                  tag="v${tag#v}"
+                  export AACT_PUBLISHED_VERSION="${published_tag#v}"
+                  ./tools/request-release.sh "${tag#v}" "$RELEASE_PR"
+                  source_commit=$(git rev-parse HEAD)
+                else
+                  read -r _ tag source_commit extra <<<"$request_state"
+                  if [[ -n "${extra:-}" || ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo 'Invalid pending release state.' >&2
+                    exit 1
+                  fi
+                  if [[ "$tag" == "$published_tag" || "$(printf '%s\n%s\n' "$published_tag" "$tag" | sort -V | tail -n1)" != "$tag" ]]; then
+                    echo "Cannot resume $tag after $published_tag was published." >&2
+                    exit 1
+                  fi
+                  # Earlier attempts may already have published versioned images;
+                  # rebuild only the exact prepared source for that version.
+                  git checkout --detach "$source_commit"
+                fi
+                new_release=true
+                ;;
+              *) echo 'Invalid release request state.' >&2; exit 1 ;;
+            esac
           else
-            tag="$EVENT_REF_NAME"
-            if [[ "$EVENT_REF_TYPE" != tag || -n "$RELEASE_TAG_INPUT" ]]; then
-              echo 'Automatic release workflow must run on a version tag without a release_tag input.' >&2
+            if [[ -n "$RELEASE_PR" ]]; then echo 'An existing-tag release cannot specify a request PR.' >&2; exit 1; fi
+            if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+              if [[ "$EVENT_REF_TYPE" == tag && -z "$RELEASE_TAG_INPUT" ]]; then
+                tag="$EVENT_REF_NAME"
+              elif [[ "$EVENT_REF_TYPE" == branch && "$EVENT_REF_NAME" == main && -n "$RELEASE_TAG_INPUT" ]]; then
+                tag="$RELEASE_TAG_INPUT"
+              else
+                echo 'Recovery must name an existing version tag.' >&2
+                exit 1
+              fi
+            else
+              tag="$EVENT_REF_NAME"
+              if [[ "$EVENT_REF_TYPE" != tag || -n "$RELEASE_TAG_INPUT" ]]; then
+                echo 'Automatic tag publication requires a version tag.' >&2
+                exit 1
+              fi
+            fi
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid release tag: ${tag}" >&2
               exit 1
             fi
+            git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+            source_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            git checkout --detach "$source_commit"
           fi
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: ${tag}" >&2
-            exit 1
-          fi
-          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
-          source_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
-          git checkout --detach "$source_commit"
-          checked_out_commit="$(git rev-parse HEAD)"
-          [[ "$source_commit" == "$checked_out_commit" ]]
+          [[ "$source_commit" == "$(git rev-parse HEAD)" ]]
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "source_commit=${source_commit}" >> "$GITHUB_OUTPUT"
+          echo "new_release=${new_release}" >> "$GITHUB_OUTPUT"
+          echo "already_published=${already_published}" >> "$GITHUB_OUTPUT"
 
       - name: Require README to name this release
+        if: steps.resolve-release.outputs.already_published != 'true'
         shell: bash
         run: |
           version="${{ steps.resolve-release.outputs.version }}"
@@ -91,14 +181,11 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - run: go -C test test ./... -count=1
+      - if: steps.resolve-release.outputs.already_published != 'true'
+        run: go -C test test ./... -count=1
 
   validate-release-archives:
+    if: needs.prepare-release.outputs.already_published != 'true'
     needs: prepare-release
     runs-on: macos-latest
     outputs:
@@ -113,6 +200,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Prepare local build tag
+        env:
+          AACT_TAG: ${{ needs.prepare-release.outputs.tag }}
+          AACT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: git show "$AACT_WORKFLOW_SHA:tools/local-release-tag.sh" | bash -s -- "$AACT_TAG"
 
       # Build and validate release binaries before any MCP image is published.
       - uses: goreleaser/goreleaser-action@v6.2.1
@@ -377,7 +470,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ needs.prepare-release.outputs.new_release == 'true' && needs.prepare-release.outputs.source_commit || github.workflow_sha }}
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -441,7 +534,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ needs.prepare-release.outputs.new_release == 'true' && needs.prepare-release.outputs.source_commit || github.workflow_sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -475,10 +568,34 @@ jobs:
         with:
           name: macos-approval-prompt-${{ needs.prepare-release.outputs.source_commit }}
           path: ${{ runner.temp }}/aact-approval
+      - name: Prepare local publication tag
+        env:
+          AACT_TAG: ${{ needs.prepare-release.outputs.tag }}
+          AACT_NEW_RELEASE: ${{ needs.prepare-release.outputs.new_release }}
+          AACT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          if [[ "$AACT_NEW_RELEASE" == true ]]; then
+            remote_tag=$(git ls-remote --refs origin "refs/tags/$AACT_TAG")
+            if [[ -n "$remote_tag" ]]; then
+              echo "Release tag $AACT_TAG appeared before publication; refusing to publish." >&2
+              exit 1
+            fi
+          fi
+          git show "$AACT_WORKFLOW_SHA:tools/local-release-tag.sh" | bash -s -- "$AACT_TAG"
+
+      - name: Validate release draft and prepare publication configuration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AACT_TAG: ${{ needs.prepare-release.outputs.tag }}
+          AACT_SOURCE_COMMIT: ${{ needs.prepare-release.outputs.source_commit }}
+          AACT_NEW_RELEASE: ${{ needs.prepare-release.outputs.new_release }}
+          AACT_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: git show "$AACT_WORKFLOW_SHA:tools/prepare-release-config.sh" | bash -s -- "$AACT_TAG" "$AACT_SOURCE_COMMIT" "$AACT_NEW_RELEASE" "$RUNNER_TEMP/aact-goreleaser.yaml"
+
       - uses: goreleaser/goreleaser-action@v6.2.1
         with:
           version: v2.18.2
-          args: release --clean
+          args: release --clean --config ${{ runner.temp }}/aact-goreleaser.yaml
         env:
           GITHUB_TOKEN: ${{ github.token }}
           AACT_IMAGE_OWNER: ${{ github.repository_owner }}

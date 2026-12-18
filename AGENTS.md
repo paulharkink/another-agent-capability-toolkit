@@ -5,9 +5,9 @@ AACT installs agent skills and configures MCP servers. Read `README.md` and
 [project vocabulary](docs/project-vocabulary.md) for the agreed meaning of
 Capability Instance and Profile.
 
-Use the documented [release procedure](docs/releasing.md). Merge the reviewed
-feature PRs first, then run the repository's **Request release** workflow. Do
-not create tags or start publication manually.
+Use the documented [release procedure](docs/releasing.md). Add the appropriate
+release label to a reviewed pull request before merging it into `main`. Do not
+create tags or start publication manually.
 
 ## Repository layout
 
