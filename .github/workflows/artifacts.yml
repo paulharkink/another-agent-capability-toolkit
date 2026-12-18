@@ -2,24 +2,42 @@ name: Development archives
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - 'main/internal/**'
-      - 'main/cmd/**'
-      - 'main/packages/**'
-      - 'test/**'
-      - 'packages/**'
-      - 'images/browser-authentication-helper/**'
-      - 'tools/**'
-      - 'scripts/snapshot-release.sh'
-      - 'scripts/approval/**'
-      - '.goreleaser.yaml'
-      - 'install.sh'
-      - 'install.ps1'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/artifacts.yml'
+
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build_archives: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.archives == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@v4
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          filters: |
+            archives:
+              - 'main/internal/**'
+              - 'main/cmd/**'
+              - 'main/packages/**'
+              - 'test/**'
+              - 'packages/**'
+              - 'images/browser-authentication-helper/**'
+              - 'tools/**'
+              - 'scripts/snapshot-release.sh'
+              - 'scripts/approval/**'
+              - '.goreleaser.yaml'
+              - 'install.sh'
+              - 'install.ps1'
+              - 'go.mod'
+              - 'go.sum'
+              - '.github/workflows/artifacts.yml'
+
   archives:
+    needs: changes
+    if: needs.changes.outputs.build_archives == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,3 +72,24 @@ jobs:
           name: aact-development-archives
           path: dist/*
           if-no-files-found: error
+
+  required-archives:
+    name: Archive checks
+    if: always()
+    needs: [changes, archives]
+    runs-on: ubuntu-latest
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      ARCHIVES_RESULT: ${{ needs.archives.result }}
+      BUILD_ARCHIVES: ${{ needs.changes.outputs.build_archives }}
+    steps:
+      - name: Require applicable checks to pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHANGES_RESULT" == success ]] || exit 1
+          if [[ "$BUILD_ARCHIVES" == true ]]; then
+            [[ "$ARCHIVES_RESULT" == success ]] || exit 1
+          else
+            [[ "$ARCHIVES_RESULT" == skipped ]] || exit 1
+          fi

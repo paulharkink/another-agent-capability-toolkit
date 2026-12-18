@@ -6,11 +6,31 @@ on:
       - 'README.md'
       - 'docs/**/*.md'
   pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**/*.md'
+
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_tests: ${{ github.event_name == 'push' || steps.filter.outputs.code == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@v4
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!README.md'
+              - '!docs/**/*.md'
+
   native:
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +48,8 @@ jobs:
         if: runner.os != 'Windows'
         run: go -C test test -race ./... -count=1 -timeout=20m
   docker:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,3 +97,27 @@ jobs:
         run: go -C test test -tags docker_integration ./integration -run '^TestArgoStandardImagePublishesPinnedClientAndPolicyTools$' -count=1
       - run: go -C test test -tags docker_integration ./integration -count=1
       - run: sh tools/test-containers.sh
+
+  required-ci:
+    name: CI checks
+    if: always()
+    needs: [changes, native, docker]
+    runs-on: ubuntu-latest
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      NATIVE_RESULT: ${{ needs.native.result }}
+      DOCKER_RESULT: ${{ needs.docker.result }}
+      RUN_TESTS: ${{ needs.changes.outputs.run_tests }}
+      IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+    steps:
+      - name: Require applicable checks to pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHANGES_RESULT" == success ]] || exit 1
+          if [[ "$RUN_TESTS" == true ]]; then
+            [[ "$NATIVE_RESULT" == success ]] || exit 1
+            if [[ "$IS_FORK" != true ]]; then [[ "$DOCKER_RESULT" == success ]] || exit 1; fi
+          else
+            [[ "$NATIVE_RESULT" == skipped && "$DOCKER_RESULT" == skipped ]] || exit 1
+          fi
