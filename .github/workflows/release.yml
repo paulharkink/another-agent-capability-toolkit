@@ -48,9 +48,19 @@ jobs:
       new_release: ${{ steps.resolve-release.outputs.new_release }}
       already_published: ${{ steps.resolve-release.outputs.already_published }}
     steps:
+      - name: Authenticate release app
+        id: release-app
+        if: inputs.bump != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.AACT_RELEASE_APP_ID }}
+          private-key: ${{ secrets.AACT_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.bump != '' && 'main' || github.workflow_sha }}
+          token: ${{ steps.release-app.outputs.token || github.token }}
           fetch-depth: 0
 
       - uses: actions/setup-go@v5
