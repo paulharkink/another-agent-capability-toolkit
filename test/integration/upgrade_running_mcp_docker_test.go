@@ -78,6 +78,10 @@ func TestVersionInstallReportsUnauthenticatedReplacement(t *testing.T) {
 	runVersionUpgradeMCPScenario(t, upgradeScenario{nativeVault: true, rejectAuthentication: true})
 }
 
+func TestVersionInstallWaitsForAuthenticationDuringStartup(t *testing.T) {
+	runVersionUpgradeMCPScenario(t, upgradeScenario{nativeVault: true, delayedAuthentication: true})
+}
+
 func TestVersionInstallRestoresMigratedVaultCredentialsAfterFailure(t *testing.T) {
 	runVersionUpgradeMCPScenario(t, upgradeScenario{nativeVault: true, badImage: true})
 }
@@ -85,7 +89,7 @@ func TestVersionInstallRestoresMigratedVaultCredentialsAfterFailure(t *testing.T
 type upgradeScenario struct {
 	unavailablePack, directInstaller, unavailableDefault, overrideInstanceDir       bool
 	badImage, concurrent, legacyTarget, legacyNoVault, legacyNoDaemon, manualUnlock bool
-	nativeVault, rejectAuthentication                                               bool
+	nativeVault, rejectAuthentication, delayedAuthentication                        bool
 }
 
 func runVersionUpgradeMCPScenario(t *testing.T, scenario upgradeScenario) {
@@ -158,6 +162,9 @@ ThreadingHTTPServer(('0.0.0.0',8765),H).serve_forever()
 		newDockerfile := "FROM " + image + "\nLABEL org.opencontainers.image.version=" + targetVersion + "\n"
 		if scenario.rejectAuthentication {
 			newDockerfile += "ENV FIXTURE_REJECT_AUTH=1\n"
+		}
+		if scenario.delayedAuthentication {
+			newDockerfile += "ENV FIXTURE_AUTH_DELAY=3s\n"
 		}
 		if err := os.WriteFile(filepath.Join(fixture, "Dockerfile"), []byte(newDockerfile), 0600); err != nil {
 			t.Fatal(err)
