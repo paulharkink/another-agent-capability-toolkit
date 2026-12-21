@@ -77,10 +77,12 @@ type FormModel struct {
 	exclusive                   map[string][]string
 	exclusiveGroup              map[string]string
 	activeGroups                map[string]string
+	linkedBooleans              map[string][]string
 	visibilityContext           map[string]any
 	resetValues                 map[string]resetValue
 	resetApplied                map[string]bool
 	resetTouched                map[string]bool
+	externalDirty               bool
 }
 
 type resetValue struct {
@@ -359,7 +361,17 @@ func (m *FormModel) resolveSectionKey(title string) string {
 
 // SetBackNavigation enables Escape as a parent-navigation signal for a
 // single-pane TUI editor. Standalone RunEditor keeps Escape cancellation by default.
-func (m *FormModel) SetBackNavigation(enabled bool)   { m.backNavigation = enabled }
+func (m *FormModel) SetBackNavigation(enabled bool) { m.backNavigation = enabled }
+
+// LinkBooleanFields keeps checkboxes for the same access grant in sync.
+func (m *FormModel) LinkBooleanFields(names ...string) {
+	if m.linkedBooleans == nil {
+		m.linkedBooleans = map[string][]string{}
+	}
+	for _, name := range names {
+		m.linkedBooleans[name] = append([]string(nil), names...)
+	}
+}
 func (m *FormModel) SetReadOnly(enabled bool)         { m.readOnly = enabled }
 func (m *FormModel) SetUnsavedExitGuard(enabled bool) { m.unsavedExitGuard = enabled }
 
@@ -621,8 +633,10 @@ func (m *FormModel) ResetFields() []string {
 // HasUnsavedChanges compares the semantic field values with the last clean
 // baseline and also accounts for text still being edited in place.
 func (m *FormModel) HasUnsavedChanges() bool {
-	return m.editor.HasUnsavedChanges() || len(m.ResetFields()) > 0 || (m.editing && m.buffer != m.editOriginal)
+	return m.externalDirty || m.editor.HasUnsavedChanges() || len(m.ResetFields()) > 0 || (m.editing && m.buffer != m.editOriginal)
 }
+
+func (m *FormModel) SetExternalDirty(dirty bool) { m.externalDirty = dirty }
 
 // HasUnsavedField reports whether one named input differs from its saved
 // baseline, including an active edit buffer or an explicit inherited-value reset.
@@ -661,6 +675,18 @@ func (m *FormModel) ChangedFieldSummary(limit int) ([]string, int) {
 
 // MarkClean records the current semantic form values as the clean baseline.
 func (m *FormModel) MarkClean() { m.editor.MarkClean() }
+
+// MarkFieldsClean updates the baseline only for fields that were saved.
+func (m *FormModel) MarkFieldsClean(names []string) {
+	for _, name := range names {
+		if value, ok := m.editor.values[name]; ok {
+			m.editor.original[name] = copyAnswers(map[string]any{name: value})[name]
+		} else {
+			delete(m.editor.original, name)
+		}
+		delete(m.resetApplied, name)
+	}
+}
 
 // ReopenAfterSave clears the completed submit result while keeping the form and
 // its clean answer baseline available for the next workspace stage.
@@ -1738,7 +1764,13 @@ func (m *FormModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.choose(def, value)
 			} else if def.Type == "boolean" && !def.Multiple {
 				current, _ := value.(bool)
-				m.setError(m.editor.Apply(def.Name, !current))
+				if linked := m.linkedBooleans[def.Name]; len(linked) > 0 {
+					for _, name := range linked {
+						m.setError(m.editor.Apply(name, !current))
+					}
+				} else {
+					m.setError(m.editor.Apply(def.Name, !current))
+				}
 				m.refreshSections()
 			} else if def.OptionsFrom != "" && len(def.Options) == 0 {
 				m.message = m.emptyChoicesText(def)

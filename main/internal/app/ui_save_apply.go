@@ -57,13 +57,12 @@ func cancellationError(resultErrors []string, err error) error {
 // credentials were imported or that authentication currently works.
 func (s *Service) credentialObservation(p catalog.Package, k state.Key) (string, string) {
 	if p.ID == "cluster-inspector" {
-		if backend := s.Store.ConfiguredSecretBackend(); backend != nil {
-			value, found, err := backend.Get(k.ID(), vault.ClusterInspectorCredentialName)
-			defer clear(value)
+		if backend, ok := s.Store.ConfiguredSecretBackend().(*vault.Store); ok {
+			value, err := readClusterInspectorCredential(backend, vault.ClusterInspectorCredentialEntry(k.Target))
 			if err != nil {
 				return "unknown", "Could not check the Cluster Inspector credential in the vault."
 			}
-			if found && len(value) != 0 {
+			if value != "" {
 				return "present", "Managed credential is in the vault; authentication was not checked."
 			}
 		}

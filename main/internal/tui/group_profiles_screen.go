@@ -119,7 +119,7 @@ func (m *Model) groupProfilesView() tea.View {
 	lines[1] = "║" + fit(" F9 Main menu: Profiles · Pack-supplied and local named groups", w-2) + "║"
 	lines[2] = "╠" + strings.Repeat("═", w-2) + "╣"
 	left, right := managementPaneWidths(w)
-	lines[3] = "║" + fit("Profiles", left) + "│" + fit("Capability Instances", right) + "║"
+	lines[3] = "║" + fit("Profiles", left) + "│" + fit("Targets", right) + "║"
 	for row := 4; row < h-5; row++ {
 		lines[row] = "║" + fit("", left) + "│" + fit("", right) + "║"
 	}
@@ -168,7 +168,7 @@ func (m *Model) groupProfilesView() tea.View {
 	lines[h-5] = "╠" + strings.Repeat("═", w-2) + "╣"
 	lines[h-4] = "║" + fit(" "+m.output, w-2) + "║"
 	lines[h-3] = "║" + fit(" c Create · e Edit memberships · l Launch all · r Retry member · Delete Remove/reset", w-2) + "║"
-	lines[h-2] = "║" + fit(" Tab/←→ Focus · ↑↓ Select · Enter Preview/open instance · F5 Refresh · Esc Back", w-2) + "║"
+	lines[h-2] = "║" + fit(" Tab/←→ Focus · ↑↓ Select · Enter Preview/open target · F5 Refresh · Esc Back", w-2) + "║"
 	lines[h-1] = "╚" + strings.Repeat("═", w-2) + "╝"
 	return tea.NewView(navyCanvas(strings.Join(lines, "\n")))
 }
@@ -200,7 +200,7 @@ func (m *Model) openGroupProfileEditor(existing *viewmodel.GroupProfile) {
 	m.groupProfileEditing = &groupProfileEdit{Name: name, Members: nil}
 	_ = backend
 	m.groupProfileRefOptions = refs
-	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: "Profile name", Type: "string", Required: true}, {Name: "members", Label: "Capability Instances", Type: "multichoice", Options: choices}}, map[string]any{"name": name, "members": selected})
+	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: "Profile name", Type: "string", Required: true}, {Name: "members", Label: "Targets", Type: "multichoice", Options: choices}}, map[string]any{"name": name, "members": selected})
 	m.form.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
 }
 func encodeGroupMember(ref config.InstanceRef) string { return ref.CapabilityID + "|||" + ref.Name }
@@ -436,7 +436,7 @@ func (m *Model) openMinimalGroupProfileAuthForm(preview viewmodel.SetupPreview, 
 	if len(inputs) == 0 {
 		m.groupProfileAuthPending = false
 		m.groupProfileAuthRef = nil
-		m.output = "No missing visible authentication inputs are declared for this instance."
+		m.output = "No missing visible authentication inputs are declared for this target."
 		return
 	}
 	defs := make([]catalog.Input, 0, len(inputs))

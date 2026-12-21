@@ -32,6 +32,7 @@ type InstanceRow struct {
 	Runtime           mcp.Instance
 	Configuration     *viewmodel.CapabilityInstance
 	Instance          *viewmodel.Instance
+	Managed           *viewmodel.ManagedCapabilityInstance
 }
 type ProfileRow = InstanceRow
 type Pane uint8
@@ -95,31 +96,10 @@ func (m *Model) contextRows() []contextRow {
 		rows := []contextRow{}
 		for i, p := range m.profiles() {
 			rows = append(rows, contextRow{ID: p.ID, Label: p.Name + " · " + p.Status, Kind: "profile", ProfileIndex: i, Key: p.Key})
-			if p.Configuration == nil {
-				continue
-			}
-			for _, child := range p.Configuration.MCPs {
-				childID := "mcp:" + child.Key.ID()
-				label := "  MCP runtime · " + child.MCPID + " · " + child.Status
-				if auth := authenticationDisplayStatus(child.AuthenticationStatus); auth != "" {
-					label += " · " + auth
-				}
-				rows = append(rows, contextRow{ID: childID, Label: label, Kind: "mcp-child", Key: child.Key, ParentKey: p.Key, MCPID: child.MCPID})
-				for _, runtime := range child.RuntimeRecords {
-					runtimeName := firstNonempty(runtime.Name, runtime.ID)
-					runtimeLabel := fmt.Sprintf("    Runtime · ID %s · %s · %s · %s", runtime.ID, runtimeName, runtime.Status, runtime.Ownership)
-					if runtime.URL != "" {
-						runtimeLabel += " · " + runtime.URL
-					}
-					rows = append(rows, contextRow{
-						ID: "runtime:" + child.Key.ID() + ":" + runtime.ID, Label: runtimeLabel, Kind: "runtime-record",
-						Key: child.Key, ParentKey: p.Key, MCPID: child.MCPID, RuntimeID: runtime.ID,
-					})
-				}
-			}
 		}
-		if !m.skillOnlyWithoutInputs(c) {
-			rows = append(rows, contextRow{ID: "create-profile", Label: "Create another instance…", Kind: "create-profile"})
+		shared := m.catalog[c.CatalogIndex].InstanceMapping() == "shared"
+		if !m.skillOnlyWithoutInputs(c) && ((!shared && !m.singleInstanceSkill(c)) || len(rows) == 0) {
+			rows = append(rows, contextRow{ID: "create-profile", Label: "Create instance…", Kind: "create-profile"})
 		}
 		rows = append(rows, contextRow{ID: "details", Label: "View capability details", Kind: "details"})
 		return rows
@@ -346,13 +326,21 @@ func (m *Model) profiles() []InstanceRow {
 	if m.instanceMode() && c.CatalogIndex >= 0 {
 		rows := []InstanceRow{}
 		snapshot := m.capabilityInstances[c.Package]
-		instances := capabilityInstances(snapshot)
-		for _, profile := range instances {
-			if profile.Key.Source != c.Source || profile.Key.Package != c.Package {
+		for _, group := range snapshot.ManagedInstances {
+			if group.Key.Source != c.Source || group.Key.Package != c.Package {
 				continue
 			}
-			copy := profile
-			rows = append(rows, InstanceRow{ID: profile.Key.ID(), Key: profile.Key, Name: profile.Ref.Name, Status: instanceStatusSummary(profile), Configuration: &copy})
+			copy := group
+			status := "Not configured"
+			if len(group.Targets) > 0 {
+				status = instanceStatusSummary(group.Targets[0])
+			}
+			row := InstanceRow{ID: group.Key.ID(), Key: group.Key, Name: group.Name, Status: status, Managed: &copy}
+			if !group.Key.SharedInstance && len(group.Targets) == 1 {
+				target := group.Targets[0]
+				row.Configuration = &target
+			}
+			rows = append(rows, row)
 		}
 		return rows
 	}
@@ -562,6 +550,10 @@ func (m *Model) homeKey(stroke string) tea.Cmd {
 	case "delete", "backspace":
 		if m.home.Focus == ProfilesPane {
 			if row, ok := m.selectedContextProfile(); ok {
+				if row.Managed != nil && row.Managed.Key.SharedInstance {
+					m.output = "Removing a shared instance is not available here."
+					return nil
+				}
 				ref := config.InstanceRef{PackID: row.Key.Source, CapabilityID: row.Key.Package, Name: row.Key.Target}
 				m.deletingInstance = &ref
 				m.home.Modal = &modalState{Kind: "delete-confirm", Selected: 0}
@@ -593,7 +585,7 @@ func (m *Model) openContextRow() tea.Cmd {
 	switch row.Kind {
 	case "create-profile":
 		if c, ok := m.selectedCapability(); ok {
-			m.openInstanceCreation(c)
+			return m.beginInstanceCreation(c)
 		}
 	case "configure":
 		return m.homeOperation("parameters")
@@ -608,6 +600,18 @@ func (m *Model) openContextRow() tea.Cmd {
 	case "details":
 		m.home.Modal = &modalState{Kind: "details"}
 	case "profile":
+		if profile, found := m.selectedContextProfile(); found && profile.Managed != nil {
+			if len(profile.Managed.Targets) == 0 {
+				return m.openEmptySharedInstanceWorkspace(*profile.Managed)
+			}
+			cmd := m.openTargetWorkspace(m.packInstanceRequest(profile.Managed.Targets[0].Key), "Overview")
+			if m.workspace != nil {
+				group := *profile.Managed
+				m.workspace.Managed = &group
+				m.workspace.SectionID, m.workspace.Section = sectionInstanceSettingsID, "Instance settings"
+			}
+			return cmd
+		}
 		if c, ok := m.selectedCapability(); ok && c.CatalogIndex < 0 {
 			if profile, found := m.selectedContextProfile(); found && profile.Key == row.Key {
 				m.openObservedInstanceWorkspace(profile)
@@ -630,6 +634,27 @@ func (m *Model) openContextRow() tea.Cmd {
 	case "target":
 		return m.openTargetWorkspace(m.packInstanceRequest(row.Key), "Overview")
 	}
+	return nil
+}
+
+func (m *Model) beginInstanceCreation(c CapabilityRow) tea.Cmd {
+	if m.singleInstanceSkill(c) && len(m.profiles()) > 0 {
+		m.output = "Skill-only capabilities can have only one instance."
+		return nil
+	}
+	if c.CatalogIndex >= 0 && m.catalog[c.CatalogIndex].InstanceMapping() == "shared" {
+		creator, ok := m.backend.(sharedInstanceCreateBackend)
+		if !ok {
+			m.output = "Creating a shared instance is unavailable."
+			return nil
+		}
+		ref := config.InstanceRef{PackID: c.Source, CapabilityID: c.Package, Name: c.Package}
+		m.busy, m.action = true, "create instance"
+		return func() tea.Msg {
+			return instanceCreatedMsg{ref: ref, shared: true, err: creator.CreateSharedInstance(m.ctx, c.Package)}
+		}
+	}
+	m.openInstanceCreation(c)
 	return nil
 }
 
@@ -743,16 +768,16 @@ func (m *Model) homeMenuItems() []homeMenuItem {
 		if row, selected := m.selectedContextProfile(); selected {
 			if m.skillOnlyWithoutInputs(c) {
 				items = append(items, homeMenuItem{"Agent access…", "agents", ""})
-			} else {
-				label := "Delete instance " + row.Name + string(rune(8230))
+			} else if row.Managed == nil || !row.Managed.Key.SharedInstance {
+				label := "Delete target " + row.Name + string(rune(8230))
 				if row.Configuration != nil && row.Configuration.Origin == "pack" {
 					label = "Reset " + row.Name + " to pack preset" + string(rune(8230))
 				}
 				items = append(items, homeMenuItem{label, "delete-instance", ""})
 			}
 		}
-		if !m.skillOnlyWithoutInputs(c) {
-			items = append(items, homeMenuItem{"Create another instance" + string(rune(8230)), "create-profile", ""})
+		if !m.skillOnlyWithoutInputs(c) && (c.CatalogIndex < 0 || ((!m.singleInstanceSkill(c) && m.catalog[c.CatalogIndex].InstanceMapping() != "shared") || len(m.profiles()) == 0)) {
+			items = append(items, homeMenuItem{"Create instance" + string(rune(8230)), "create-profile", ""})
 		}
 		items = append(items, homeMenuItem{"View capability details", "details", ""}, homeMenuItem{"Back", "back", ""})
 		return items
@@ -795,7 +820,7 @@ func (m *Model) homeMenuItems() []homeMenuItem {
 func (m *Model) capabilitySetupLabel(c CapabilityRow) string {
 	if c.CatalogIndex >= 0 && c.CatalogIndex < len(m.catalog) {
 		p := m.catalog[c.CatalogIndex]
-		if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 {
+		if p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared" {
 			return "Install skill\u2026"
 		}
 	}
@@ -979,7 +1004,7 @@ func (m *Model) homeOperation(action string) tea.Cmd {
 		}
 		if action == "create-profile" {
 			if c, ok := m.selectedCapability(); ok {
-				m.openInstanceCreation(c)
+				return m.beginInstanceCreation(c)
 			}
 			return nil
 		}
@@ -994,11 +1019,14 @@ func (m *Model) homeOperation(action string) tea.Cmd {
 		if row, ok := m.selectedContextRow(); ok {
 			if row.Kind == "create-profile" {
 				if c, ok := m.selectedCapability(); ok {
-					m.openInstanceCreation(c)
+					return m.beginInstanceCreation(c)
 				}
 				return nil
 			}
 			if row.Kind == "profile" {
+				if profile, ok := m.selectedContextProfile(); ok && profile.Managed != nil {
+					return m.openContextRow()
+				}
 				section := "Overview"
 				if action == "agents" {
 					section = "Agents"
@@ -1089,7 +1117,15 @@ func (m *Model) skillOnlyWithoutInputs(c CapabilityRow) bool {
 		return false
 	}
 	p := m.catalog[c.CatalogIndex]
-	return p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0
+	return p.HasSkill() && !p.HasMCP() && len(p.Inputs) == 0 && p.InstanceMapping() != "shared"
+}
+
+func (m *Model) singleInstanceSkill(c CapabilityRow) bool {
+	if c.CatalogIndex < 0 || c.CatalogIndex >= len(m.catalog) {
+		return false
+	}
+	p := m.catalog[c.CatalogIndex]
+	return p.HasSkill() && !p.HasMCP() && len(p.Plugins) == 0 && p.InstanceMapping() != "shared"
 }
 
 func (m *Model) homeMouse(msg tea.MouseMsg) tea.Cmd {
@@ -1181,7 +1217,7 @@ func (m *Model) selectedDetail() string {
 			switch row.Kind {
 			case "mcp-child":
 				if child := m.contextMCP(row.ParentKey, row.MCPID); child != nil {
-					lines := []string{c.Name + " · MCP definition " + child.MCPID, "Instance: " + row.ParentKey.Target, "Runtime summary: " + child.Status + " · ownership: " + child.Ownership}
+					lines := []string{c.Name + " · MCP definition " + child.MCPID, "Target: " + row.ParentKey.Target, "Runtime summary: " + child.Status + " · ownership: " + child.Ownership}
 					if auth := authenticationDisplayStatus(child.AuthenticationStatus); auth != "" {
 						lines = append(lines, "Authentication: "+auth)
 					}
@@ -1194,7 +1230,7 @@ func (m *Model) selectedDetail() string {
 				if child := m.contextMCP(row.ParentKey, row.MCPID); child != nil {
 					for _, record := range child.RuntimeRecords {
 						if record.ID == row.RuntimeID {
-							lines := []string{c.Name + " · Runtime for MCP " + child.MCPID, "Instance: " + row.ParentKey.Target, "Runtime ID: " + record.ID, "Container: " + nonempty(record.Name, "unknown"), "Status: " + record.Status, "Ownership: " + record.Ownership}
+							lines := []string{c.Name + " · Runtime for MCP " + child.MCPID, "Target: " + row.ParentKey.Target, "Runtime ID: " + record.ID, "Container: " + nonempty(record.Name, "unknown"), "Status: " + record.Status, "Ownership: " + record.Ownership}
 							if record.URL != "" {
 								lines = append(lines, "Endpoint: "+record.URL)
 							}
@@ -1209,7 +1245,7 @@ func (m *Model) selectedDetail() string {
 		}
 		if p, ok := m.selectedContextProfile(); ok {
 			if p.Configuration != nil {
-				return c.Name + " · Instance " + p.Name + " · " + instanceStatusSummary(*p.Configuration)
+				return c.Name + " · Target " + p.Name + " · " + instanceStatusSummary(*p.Configuration)
 			}
 			return fmt.Sprintf("%s / %s / %s / %s · %s · %s", p.Key.Source, p.Key.Package, p.Key.Environment, p.Key.Target, p.Name, p.URL) + " · owner: " + p.Runtime.Ownership
 		}
@@ -1233,7 +1269,7 @@ func (m *Model) selectedDetail() string {
 	detail := fmt.Sprintf("Capability Pack · %s · %s", c.Name, strings.Join(components, " + "))
 	if c.MCP {
 		if m.instanceMode() {
-			detail += fmt.Sprintf(" · %d instances", len(m.profiles()))
+			detail += fmt.Sprintf(" · %d targets", len(m.profiles()))
 		} else {
 			detail += fmt.Sprintf(" · %d MCP runtimes", len(m.profiles()))
 		}
@@ -1328,7 +1364,7 @@ func (m *Model) homeView() tea.View {
 		if c.MCP && c.CatalogIndex >= 0 {
 			contextDisplay = append(contextDisplay, displayRow{text: "MCP runtimes", contextIndex: -1, kind: "heading"})
 			if len(ps) == 0 {
-				contextDisplay = append(contextDisplay, displayRow{text: "No instances yet — configure/install to create one", contextIndex: -1, kind: "empty"})
+				contextDisplay = append(contextDisplay, displayRow{text: "No targets yet — configure/install to create one", contextIndex: -1, kind: "empty"})
 			} else {
 				for i, p := range ps {
 					environment, target := p.Key.Environment, p.Key.Target
@@ -1550,12 +1586,12 @@ func (m *Model) overlay(lines []string) []string {
 	} else if m.home.Modal.Kind == "delete-confirm" {
 		if m.deletingInstance != nil {
 			if m.selectedInstanceIsPackPreset() {
-				title = "Reset instance " + m.deletingInstance.Name + " to pack preset?"
+				title = "Reset target " + m.deletingInstance.Name + " to pack preset?"
 			} else {
-				title = "Delete instance " + m.deletingInstance.Name + "?"
+				title = "Delete target " + m.deletingInstance.Name + "?"
 			}
 		} else {
-			title = "Delete instance?"
+			title = "Delete target?"
 		}
 	} else if m.home.Modal.Kind == "actions" {
 		if m.home.Focus == ProfilesPane {

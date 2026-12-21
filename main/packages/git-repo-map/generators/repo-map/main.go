@@ -20,11 +20,18 @@ type request struct {
 }
 
 type result struct {
-	Repositories []Repository `json:"repositories"`
+	Repositories any `json:"repositories"`
 }
 
-func run(stdin io.Reader, stdout, stderr io.Writer) int {
+type repositoryGroup struct {
+	Host  string   `json:"host"`
+	Name  string   `json:"name"`
+	Paths []string `json:"paths"`
+}
+
+func run(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 	fail := func(message string) int { fmt.Fprintln(stderr, "repo-map:", message); return 1 }
+	grouped := len(args) == 1 && args[0] == "--grouped"
 	const maxRequest = 16 << 20
 	input, err := io.ReadAll(io.LimitReader(stdin, maxRequest+1))
 	if err != nil {
@@ -61,7 +68,19 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err.Error())
 	}
-	output, err := json.Marshal(result{rows})
+	var repositories any = rows
+	if grouped {
+		groups := make([]repositoryGroup, 0)
+		for _, row := range rows {
+			if len(groups) == 0 || groups[len(groups)-1].Host != row.Host || groups[len(groups)-1].Name != row.Name {
+				groups = append(groups, repositoryGroup{Host: row.Host, Name: row.Name})
+			}
+			last := len(groups) - 1
+			groups[last].Paths = append(groups[last].Paths, row.Path)
+		}
+		repositories = groups
+	}
+	output, err := json.Marshal(result{repositories})
 	if err != nil {
 		return fail("cannot encode repository map")
 	}
@@ -76,4 +95,4 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func main() { os.Exit(run(os.Stdin, os.Stdout, os.Stderr)) }
+func main() { os.Exit(run(os.Stdin, os.Stdout, os.Stderr, os.Args[1:])) }

@@ -31,6 +31,11 @@ func selectMCPProfile(p catalog.Package, name string) (catalog.MCP, error) {
 }
 
 func mcpDefinitionKey(base state.Key, p catalog.Package, profile catalog.MCP) state.Key {
+	if p.InstanceMapping() == "shared" {
+		base.Environment = ""
+		base.Target = ""
+		base.SharedInstance = true
+	}
 	if p.MCP != nil && len(p.MCPs) == 0 {
 		return base
 	}
@@ -132,7 +137,6 @@ func validateAgentRegistrationCredentialSafety(profile catalog.MCP) error {
 	}
 	return errors.New("cannot store provider credentials in agent MCP configuration; secret-aware vault gateway integration is pending")
 }
-
 
 func profileRegistrationName(profile catalog.MCP, key state.Key, values map[string]any) string {
 	// Kept as a separate helper so package authors can choose a stable readable

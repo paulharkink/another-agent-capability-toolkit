@@ -6,34 +6,21 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 )
 
-// ClusterInspectorCredentialName is the vault entry and private handoff scope
-// for a managed kubeconfig. It has a separate record to allow atomic refresh.
+// ClusterInspectorCredentialName is the alias for a managed target kubeconfig.
 const ClusterInspectorCredentialName = "managed-kubeconfig"
 
-func (a *API) readClusterInspectorCredential(w http.ResponseWriter, namespace string) {
-	value, found, err := a.store.Get(namespace, ClusterInspectorCredentialName)
-	if err != nil {
-		http.Error(w, "cluster credential unavailable", http.StatusInternalServerError)
-		return
-	}
-	if !found {
-		http.Error(w, "cluster credential not found", http.StatusNotFound)
-		return
-	}
-	defer clear(value)
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]string{"value": string(value)})
+// ClusterInspectorCredentialField is the protected field on the target entry.
+const ClusterInspectorCredentialField = "kubeconfig"
+
+// ClusterInspectorCredentialEntry maps a managed target to its native entry.
+func ClusterInspectorCredentialEntry(target string) []string {
+	return []string{"cluster-inspector", "target", target}
 }
 
 func (a *API) serveClusterInspectorCredential(w http.ResponseWriter, r *http.Request, namespace, token string) {
-	restricted, scoped, valid := a.tokenScope(token, namespace, ClusterInspectorCredentialName)
-	_, canRefresh, passwordScopeValid := a.tokenScope(token, namespace, "password")
-	if !valid || !passwordScopeValid || !restricted || !scoped {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	if r.Method != http.MethodPut {
 		w.Header().Set("Allow", http.MethodPut)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -57,11 +44,49 @@ func (a *API) serveClusterInspectorCredential(w http.ResponseWriter, r *http.Req
 		http.Error(w, "invalid credential refresh", http.StatusBadRequest)
 		return
 	}
-	if previousMode == "openshift" && !canRefresh {
+	// Keep the policy valid until the field update completes.
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	bound, valid := a.tokens[token]
+	if !valid || bound != namespace {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	scope := a.entryScopes[token]
+	inputs := a.entryInputs[token]
+	parts := strings.Split(inputs[ClusterInspectorCredentialName], "/")
+	if len(parts) != 4 || parts[0] != "cluster-inspector" || parts[1] != "target" || parts[3] != ClusterInspectorCredentialField {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	swapped, err := a.store.CompareAndReplace(namespace, ClusterInspectorCredentialName, []byte(body.Previous), []byte(body.Value))
+	entry := parts[:3]
+	if _, allowed := scope[strings.Join(entry, "/")]; !allowed {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if previousMode == "openshift" {
+		passwordPath := inputs["password"]
+		i := strings.LastIndexByte(passwordPath, '/')
+		if i < 0 {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		passwordEntry, field := passwordPath[:i], passwordPath[i+1:]
+		if _, allowed := scope[passwordEntry]; !allowed {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fields, err := a.store.EntryFields(strings.Split(passwordEntry, "/"))
+		if err != nil {
+			http.Error(w, "cluster credential unavailable", http.StatusInternalServerError)
+			return
+		}
+		if value, _ := fields[field].(string); value == "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+	swapped, err := a.store.CompareAndReplaceEntryField(entry, ClusterInspectorCredentialField, body.Previous, body.Value)
 	if err != nil {
 		http.Error(w, "cluster credential unavailable", http.StatusInternalServerError)
 		return

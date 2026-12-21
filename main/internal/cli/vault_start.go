@@ -221,9 +221,6 @@ func confirmVaultCredentialSave(input io.Reader, output io.Writer) bool {
 
 func attachSharedVault(store *state.Store, stateRoot string, vaultStore *vault.Store, masterPassword []byte) error {
 	store.SetSecretBackend(vaultStore)
-	if err := store.MigrateLegacySecretInputs(); err != nil {
-		return err
-	}
 	executable, err := os.Executable()
 	if err != nil {
 		return err
