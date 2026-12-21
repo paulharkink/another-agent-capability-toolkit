@@ -1488,6 +1488,11 @@ func (r *Runtime) List(ctx context.Context) ([]Instance, error) {
 	present := map[string]bool{}
 	for _, id := range ids {
 		d, e := r.inspect(ctx, id)
+		if isDockerNotFound(e) {
+			// A container can be removed between the inventory and inspection.
+			// Continue observing the remaining containers.
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
