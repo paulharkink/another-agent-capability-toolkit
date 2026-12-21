@@ -768,24 +768,17 @@ func migrateUpgradeFixtureVault(t *testing.T, executable, root string, info vaul
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := state.Open(root)
-	if err != nil {
+	if _, err := state.Open(root); err != nil {
 		t.Fatal(err)
 	}
-	owner, err := store.InstallationID()
-	if err != nil {
-		t.Fatal(err)
+	keys := []state.LegacyIdentityKey{
+		{Source: "upgrade-test-" + suffix, Package: "fixture", Target: "running"},
+		{Source: "upgrade-test-" + suffix, Package: "fixture", Target: "stopped"},
+		{Source: "upgrade-other-" + suffix, Package: "fixture", Target: "other"},
 	}
-	keys := []state.Key{
-		state.NewInstanceKey(owner, "upgrade-test-"+suffix, "fixture", "running"),
-		state.NewInstanceKey(owner, "upgrade-test-"+suffix, "fixture", "stopped"),
-		state.NewInstanceKey(owner, "upgrade-other-"+suffix, "fixture", "other"),
-	}
+	instances := make([]map[string]any, 0, len(keys))
 	for i, key := range keys {
-		key.Target = key.Instance
-		if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-			t.Fatal(err)
-		}
+		instances = append(instances, map[string]any{"key": key, "name": key.Target, "local": true})
 		value, err := json.Marshal(map[string]any{"version": 1, "values": map[string]string{"credential": "synthetic-" + names[i]}})
 		if err != nil {
 			t.Fatal(err)
@@ -793,6 +786,9 @@ func migrateUpgradeFixtureVault(t *testing.T, executable, root string, info vaul
 		if err := secrets.Put(key.ID(), "aact-private-inputs-v1", value); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := state.WriteJSON(filepath.Join(root, "manager", "instances.json"), map[string]any{"version": 1, "instances": instances}); err != nil {
+		t.Fatal(err)
 	}
 	command := exec.Command(executable, "--state-root", root, "--vault", path)
 	command.Stdin = strings.NewReader(string(password) + "\n")
