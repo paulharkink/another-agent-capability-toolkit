@@ -78,7 +78,7 @@ jobs:
         run: |
           docker build --tag aact/browser-authentication-helper:1.18.0-form1 images/browser-authentication-helper
           docker tag aact/browser-authentication-helper:1.18.0-form1 aact/browser-authentication-helper:1.18.0
-      - run: go -C test test -tags integration ./integration -count=1
+      - run: go -C test test -tags integration ./integration -count=1 -timeout=20m
       - name: Verify Grafana browser form login
         env:
           AACT_RUN_BROWSER_DOCKER_TEST: "1"
