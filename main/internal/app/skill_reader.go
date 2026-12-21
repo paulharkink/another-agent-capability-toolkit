@@ -17,7 +17,7 @@ import (
 )
 
 func (s *Service) skillReaderArtifactDir(key state.Key, skill string) string {
-	return filepath.Join(s.Store.KeyDir(key), "saved-skills", skill)
+	return filepath.Join(s.Store.KeyDir(key.Parent()), "saved-skills", skill)
 }
 
 func (s *Service) hasSkillReader(capability, skill string) bool {
@@ -51,7 +51,7 @@ func (s *Service) saveSkillReaderArtifact(ctx context.Context, p catalog.Package
 	if manifest == "" {
 		manifest = filepath.Join(s.Source.Root, "aact.toml")
 	}
-	stage, err := (render.Renderer{Generated: generated, PackManifest: manifest}).StageSkill(ctx, p, *selected, values, instance, s.Store.GeneratedDir(key))
+	stage, err := (render.Renderer{Generated: generated, PackManifest: manifest}).StageSkill(ctx, p, *selected, values, instance, s.Store.GeneratedDir(key.Parent()))
 	if err != nil {
 		return err
 	}
@@ -134,7 +134,10 @@ func (s *Service) skillReaderMount(reader catalog.SkillReader) (mcp.Mount, error
 	}
 	var key state.Key
 	if p.InstanceMapping() == "shared" {
-		key = state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+		key, err = s.Store.LocalInstanceKey(s.Source.ID, p.ID, p.ID)
+		if err != nil {
+			return mcp.Mount{}, err
+		}
 		records, err := s.Store.Instances()
 		if err != nil {
 			return mcp.Mount{}, err

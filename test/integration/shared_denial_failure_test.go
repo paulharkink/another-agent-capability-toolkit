@@ -59,9 +59,9 @@ func TestTUIKeepsDeniedSharedAccessUnsavedAfterPolicyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: pack.ID, Package: "company-guidance", Target: "ota"}
+	key := fixtureTargetKey(t, store, pack.ID, "company-guidance", "ota")
 	api := vault.NewAPI(secrets, nil)
-	runtime := &failSharedPolicyRuntime{livePolicyRuntime: &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: key}}
+	runtime := &failSharedPolicyRuntime{livePolicyRuntime: &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: fixtureRuntimeKey(t, store, pack.ID, "company-guidance", "ota", "reference-api")}}
 	svc := app.New(pack.LegacySource(), store, app.Options{Runtime: runtime})
 	ref := config.InstanceRef{PackID: pack.ID, CapabilityID: "company-guidance", Name: "ota"}
 	if err := svc.UISaveInputs(context.Background(), viewmodel.SetupInstallRequest{SetupRequest: viewmodel.SetupRequest{Ref: ref}, Inputs: map[string]any{"password": "secret"}, SharedApprovals: map[string]viewmodel.SharedInputApproval{"password": {Path: "shared/clusters/ota/password", Allowed: true}}}); err != nil {
@@ -189,8 +189,8 @@ vault_path='clusters/${target}/password'
 	failing := &failSharedSaveVault{Store: secrets}
 	store.SetSecretBackend(failing)
 	api := vault.NewAPI(secrets, nil)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
-	runtime := &failSharedPolicyRuntime{livePolicyRuntime: &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: key}}
+	key := fixtureTargetKey(t, store, "fixture", "eve", "ota")
+	runtime := &failSharedPolicyRuntime{livePolicyRuntime: &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: fixtureRuntimeKey(t, store, "fixture", "eve", "ota", "service")}}
 	home := t.TempDir()
 	probe := agents.DiscoveryProbe{Home: home, GOOS: "linux", Getenv: func(string) string { return "" }, LookPath: func(name string) (string, error) { return "fixture", nil }}
 	svc := app.New(config.Pack{ID: "fixture", Root: root, ProfileRoot: filepath.Join(root, "environments"), Catalog: []catalog.Package{p}}.LegacySource(), store, app.Options{Runtime: runtime, DiscoveryProbe: &probe, AgentScopes: map[string]agents.Scope{"opencode": {ID: "opencode", Home: home, ExplicitHome: true}}})

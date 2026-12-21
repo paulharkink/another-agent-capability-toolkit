@@ -134,17 +134,14 @@ func achievedComponentDestinations(draft *setupRetryDraft, result *viewmodel.Ope
 	for _, id := range requested {
 		achieved := map[string]bool{}
 		for _, row := range result.Changes {
-			if row.AgentID != id || row.Key.Source != draft.preview.Key.Source || row.Key.Package != draft.preview.Key.Package || row.Key.Environment != draft.preview.Key.Environment || row.Key.Target != draft.preview.Key.Target {
+			if row.AgentID != id || row.Key.Parent() != draft.preview.Key.Parent() {
 				continue
 			}
 			switch row.Component {
 			case "skill":
 				achieved["skill:"+filepath.Base(row.Destination)] = true
 			case "mcp":
-				name := row.Key.MCP
-				if name == "" {
-					name = row.Key.MCPDefinition
-				}
+				name := row.Key.MCPDefinition
 				if name == "" && len(draft.preview.MCPDefinitions) == 1 {
 					name = draft.preview.MCPDefinitions[0].Name
 				}

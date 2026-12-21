@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,7 @@ func TestSavedInputsAreNativeKeePassFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBackend(secrets)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := nativeVaultTargetKey(t, store, "fixture", "eve", "ota")
 	if err := store.SaveSecretInputs(key, map[string]any{"password": "synthetic-password", "token": "synthetic-token"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +104,7 @@ func TestOneVaultTokenGrantsWholeEntriesAcrossPaths(t *testing.T) {
 		}
 	}
 	api := vault.NewAPI(store, nil)
-	namespace := (state.Key{Source: "fixture", Package: "eve", Target: "ota"}).ID()
+	namespace := state.NewInstanceKey("11111111111111111111111111111111", "fixture", "eve", "ota").ID()
 	token, err := api.IssueEntryToken(namespace, [][]string{{"eve", "ota"}, {"shared", "clusters", "ota"}, {"shared", "missing"}})
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +196,7 @@ func TestRunningVaultTokenUsesUpdatedEntryPermissions(t *testing.T) {
 		}
 	}
 	api := vault.NewAPI(store, nil)
-	namespace := (state.Key{Source: "fixture", Package: "eve", Target: "ota"}).ID()
+	namespace := state.NewInstanceKey("11111111111111111111111111111111", "fixture", "eve", "ota").ID()
 	token, err := api.IssueEntryToken(namespace, [][]string{{"eve", "ota"}, {"shared", "clusters", "ota"}})
 	if err != nil {
 		t.Fatal(err)
@@ -250,10 +251,8 @@ func TestStandaloneVaultMigrationMovesExistingPrivateInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
-	if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: "ota", Local: true}); err != nil {
-		t.Fatal(err)
-	}
+	key := state.LegacyIdentityKey{Source: "fixture", Package: "eve", Target: "ota"}
+	identityMigrationLedger(t, store, "instances", []map[string]any{{"key": key, "name": "ota", "local": true}})
 	old, err := json.Marshal(map[string]any{"version": 1, "values": map[string]any{"password": "synthetic-migrated-password"}})
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +260,7 @@ func TestStandaloneVaultMigrationMovesExistingPrivateInputs(t *testing.T) {
 	if err := secrets.Put(key.ID(), "aact-private-inputs-v1", old); err != nil {
 		t.Fatal(err)
 	}
-	oldPath := filepath.Join(store.AuthDir(key), "aact-private-inputs.json")
+	oldPath := filepath.Join(filepath.Join(root, "instances", key.ID(), "auth"), "aact-private-inputs.json")
 	if err := os.MkdirAll(filepath.Dir(oldPath), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +286,10 @@ func TestStandaloneVaultMigrationMovesExistingPrivateInputs(t *testing.T) {
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatal("old plaintext input record remains")
 	}
-	bindings, err := store.VaultInputBindings(key)
+	if err := store.MigrateIdentities(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := store.VaultInputBindings(nativeVaultTargetKey(t, store, "fixture", "eve", "ota"))
 	if err != nil || bindings["password"].Path != "eve/target/ota/password" {
 		t.Fatalf("migrated instance does not reference its private field: %v", err)
 	}
@@ -301,7 +303,7 @@ func TestStandaloneVaultMigrationReportsUnmappedOldRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := state.LegacyIdentityKey{Source: "fixture", Package: "eve", Target: "ota"}
 	old := []byte(`{"version":1,"values":{"password":"synthetic-value"}}`)
 	if err := secrets.Put(key.ID(), "aact-private-inputs-v1", old); err != nil {
 		t.Fatal(err)
@@ -332,14 +334,12 @@ func TestStandaloneVaultMigrationPreservesConflictingOldRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
-	if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: "ota", Local: true}); err != nil {
-		t.Fatal(err)
-	}
+	key := state.LegacyIdentityKey{Source: "fixture", Package: "eve", Target: "ota"}
+	identityMigrationLedger(t, store, "instances", []map[string]any{{"key": key, "name": "ota", "local": true}})
 	if err := secrets.Put(key.ID(), "aact-private-inputs-v1", []byte(`{"version":1,"values":{"password":"one"}}`)); err != nil {
 		t.Fatal(err)
 	}
-	oldPath := filepath.Join(store.AuthDir(key), "aact-private-inputs.json")
+	oldPath := filepath.Join(filepath.Join(root, "instances", key.ID(), "auth"), "aact-private-inputs.json")
 	if err := os.MkdirAll(filepath.Dir(oldPath), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestStandaloneVaultMigrationReportsUnmappedPlaintextRecords(t *testing.T) {
 	if _, err := vaultfixture.Open(path, []byte("fixture-vault-password")); err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := state.LegacyIdentityKey{Source: "fixture", Package: "eve", Target: "ota"}
 	oldPath := filepath.Join(root, "instances", key.ID(), "auth", "aact-private-inputs.json")
 	if err := os.MkdirAll(filepath.Dir(oldPath), 0700); err != nil {
 		t.Fatal(err)
@@ -417,7 +417,7 @@ func TestStandaloneVaultMigrationFindsPackPresetWithoutInstanceRecord(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: pack.ID, Package: "company-guidance", Target: "ota"}
+	key := state.LegacyIdentityKey{Source: pack.ID, Package: "company-guidance", Target: "ota"}
 	if err := secrets.Put(key.ID(), "aact-private-inputs-v1", []byte(`{"version":1,"values":{"password":"synthetic-value"}}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestNativeInputRevisionChangesWhenCredentialRotates(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBackend(secrets)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := nativeVaultTargetKey(t, store, "fixture", "eve", "ota")
 	if err := store.SaveSecretInputs(key, map[string]any{"password": "synthetic-first"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func TestSavedInstanceUsesItsResolvedPrivateVaultPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBackend(secrets)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := nativeVaultTargetKey(t, store, "fixture", "eve", "ota")
 	if err := store.SaveVaultInputBindings(key, map[string]state.VaultInputBinding{"password": {Path: "eve/service/secret"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +503,7 @@ func TestInstanceCannotUseAnotherCapabilityPrivateVaultPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBackend(secrets)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := nativeVaultTargetKey(t, store, "fixture", "eve", "ota")
 	if err := store.SaveVaultInputBindings(key, map[string]state.VaultInputBinding{"password": {Path: "adam/banking/password"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -514,4 +514,15 @@ func TestInstanceCannotUseAnotherCapabilityPrivateVaultPath(t *testing.T) {
 	if err != nil || len(fields) != 0 {
 		t.Fatal("another capability's private entry was modified")
 	}
+}
+
+func nativeVaultTargetKey(t *testing.T, store *state.Store, pack, capability, target string) state.Key {
+	t.Helper()
+	owner, err := store.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := state.NewInstanceKey(owner, pack, capability, target)
+	key.Target = target
+	return key
 }

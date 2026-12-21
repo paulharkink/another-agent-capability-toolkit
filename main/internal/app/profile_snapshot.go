@@ -86,15 +86,11 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 		if instance.Path != "" {
 			row.Origin = "pack"
 		}
-		key, e := s.Store.ResolveInstanceKey(s.Source.ID, p.ID, instance.Ref.Name)
+		key, e := s.localTargetKey(p, instance.Ref)
 		row.Key = key
 		if e == nil {
-			if _, observedForeign := foreignParents[key]; observedForeign {
-				// The running runtime is the authoritative cross-installation view.
-				// Do not present this Windows installation's preset/defaults/answers
-				// as the inputs used by the foreign instance.
-				continue
-			}
+			instance.Ref.InstanceID = key.InstanceID
+			row.Ref = instance.Ref
 		}
 		row.CompletionScopeRelevant = completionScopeRelevant(key, records, rows)
 		if e != nil {
@@ -139,7 +135,7 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 		destinations := []string{}
 		hasDestinationSelection := false
 		for _, r := range records {
-			if r.Key == key && r.Selection != nil {
+			if r.Key == key.Parent() && r.Selection != nil {
 				hasDestinationSelection = true
 				destinations = append(destinations, r.Selection.DestinationIDs...)
 			}
@@ -211,7 +207,7 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 			}
 			for _, definition := range packageMCPProfiles(p, values) {
 				child := mcpDefinitionKey(key, p, definition)
-				name, nerr := declaredRegistrationName(definition, child, values)
+				name, nerr := s.declaredRegistrationName(definition, child, values)
 				if nerr != nil {
 					snapshot.Errors = append(snapshot.Errors, nerr.Error())
 				}
@@ -307,10 +303,7 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 			}
 			runtime := orphanRuntimes[record.Key]
 			if runtime == nil {
-				name := record.Key.MCP
-				if name == "" {
-					name = record.Key.MCPDefinition
-				}
+				name := record.Key.MCPDefinition
 				runtime = &viewmodel.RuntimeStatus{
 					MCPID: name, Key: record.Key, Status: "missing", Ownership: "unknown",
 					ObservedAt: snapshot.ObservedAt, Stale: runtimeErr != nil,
@@ -347,7 +340,7 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 		}
 		sort.Slice(orphanKeys, func(i, j int) bool {
 			left, right := orphanKeys[i], orphanKeys[j]
-			return strings.Join([]string{left.Source, left.Package, left.Environment, left.Target, left.MCP, left.MCPDefinition}, "\x00") < strings.Join([]string{right.Source, right.Package, right.Environment, right.Target, right.MCP, right.MCPDefinition}, "\x00")
+			return strings.Join([]string{left.InstanceID, left.Target, left.MCPDefinition}, "\x00") < strings.Join([]string{right.InstanceID, right.Target, right.MCPDefinition}, "\x00")
 		})
 		for _, child := range orphanKeys {
 			row.MCPs = append(row.MCPs, *orphanRuntimes[child])
@@ -361,7 +354,7 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 	}
 	sort.Slice(foreignKeys, func(i, j int) bool {
 		left, right := foreignKeys[i], foreignKeys[j]
-		return strings.Join([]string{left.Source, left.Package, left.Environment, left.Target}, "\x00") < strings.Join([]string{right.Source, right.Package, right.Environment, right.Target}, "\x00")
+		return strings.Join([]string{left.Instance, left.InstanceID}, "\x00") < strings.Join([]string{right.Instance, right.InstanceID}, "\x00")
 	})
 	for _, key := range foreignKeys {
 		row := observedForeignCapabilityInstance(p.ID, key, foreignParents[key], p, snapshot.ObservedAt)
@@ -372,18 +365,37 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 		snapshot.Instances = append(snapshot.Instances, row)
 		snapshot.Profiles = append(snapshot.Profiles, row)
 	}
-	if p.InstanceMapping() == "shared" {
-		sharedKey := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+	groupIndices := map[string]int{}
+	shared := p.InstanceMapping() == "shared"
+	if shared {
+		// Shared instances are explicitly created, including when they have no
+		// configured targets yet.
 		for _, record := range records {
-			if record.Key == sharedKey {
-				snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{Key: sharedKey, Name: p.ID, Targets: append([]viewmodel.CapabilityInstance(nil), snapshot.Instances...)})
-				break
+			key := record.Key
+			if record.Local && key.Source == s.Source.ID && key.Package == p.ID && key == key.Parent() {
+				groupIndices[key.InstanceID] = len(snapshot.ManagedInstances)
+				snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{
+					Key: key, Name: key.Instance, TargetsShareInstance: true,
+				})
 			}
 		}
-	} else {
-		for _, target := range snapshot.Instances {
-			snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{Key: target.Key, Name: target.Ref.Name, Targets: []viewmodel.CapabilityInstance{target}})
+	}
+	for _, target := range snapshot.Instances {
+		parent := target.Key.Parent()
+		if parent.InstanceID == "" {
+			continue
 		}
+		if index, exists := groupIndices[parent.InstanceID]; exists {
+			snapshot.ManagedInstances[index].Targets = append(snapshot.ManagedInstances[index].Targets, target)
+			continue
+		}
+		if shared && target.Origin != "observed" {
+			continue
+		}
+		groupIndices[parent.InstanceID] = len(snapshot.ManagedInstances)
+		snapshot.ManagedInstances = append(snapshot.ManagedInstances, viewmodel.ManagedCapabilityInstance{
+			Key: parent, Name: parent.Instance, Targets: []viewmodel.CapabilityInstance{target},
+		})
 	}
 	return snapshot, nil
 }
@@ -441,7 +453,7 @@ func (s *Service) observedForeignAgentComponents(ctx context.Context, p catalog.
 			errorsFound = append(errorsFound, id+": "+adapterErr.Error())
 		}
 		for _, row := range managed {
-			name := foreignAgentComponentName(p, parent, row)
+			name := foreignAgentComponentName(row)
 			componentSeen[foreignObservedComponentID(id, row.Component, name)] = true
 			status := viewmodel.ComponentStatus{AgentID: id, Kind: row.Component, Name: name, Status: "absent"}
 			if adapterErr != nil {
@@ -487,8 +499,7 @@ func (s *Service) observedForeignAgentComponents(ctx context.Context, p catalog.
 				// Their configured MCP destination is known absent; they cannot
 				// make an otherwise confirmed empty inventory Unknown.
 				for _, definition := range definitions {
-					childKey := mcpDefinitionKey(parent, p, definition)
-					if !hasObservedRuntime(runtimes, childKey) {
+					if !hasObservedRuntime(runtimes, definition.Name) {
 						continue
 					}
 					componentID := foreignObservedComponentID(id, "mcp", definition.Name)
@@ -517,10 +528,9 @@ func (s *Service) observedForeignAgentComponents(ctx context.Context, p catalog.
 		observation := observations[id]
 		observeErr := observeErrors[id]
 		for _, definition := range definitions {
-			childKey := mcpDefinitionKey(parent, p, definition)
 			var runtime *mcp.Instance
 			for i := range runtimes {
-				if runtimes[i].Key == childKey {
+				if runtimes[i].Key.MCPDefinition == definition.Name {
 					runtime = &runtimes[i]
 					break
 				}
@@ -579,9 +589,9 @@ func foreignObservedComponentID(agentID, kind, name string) string {
 	return agentID + "\x00" + kind + "\x00" + name
 }
 
-func hasObservedRuntime(runtimes []mcp.Instance, key state.Key) bool {
+func hasObservedRuntime(runtimes []mcp.Instance, definitionName string) bool {
 	for _, runtime := range runtimes {
-		if runtime.Key == key {
+		if runtime.Key.MCPDefinition == definitionName {
 			return true
 		}
 	}
@@ -604,23 +614,12 @@ func observedForeignAgentComponentMatches(row state.Installation, observed agent
 	}
 }
 
-func foreignAgentComponentName(p catalog.Package, parent state.Key, row state.Installation) string {
+func foreignAgentComponentName(row state.Installation) string {
 	switch row.Component {
 	case "skill":
 		return filepath.Base(row.Destination)
 	case "mcp":
-		for _, definition := range p.MCPDefinitions() {
-			if mcpDefinitionKey(parent, p, definition) == row.Key {
-				return definition.Name
-			}
-		}
-		if row.Key.MCPDefinition != "" {
-			return row.Key.MCPDefinition
-		}
-		if row.Key.MCP != "" {
-			return row.Key.MCP
-		}
-		return row.RegistrationName
+		return row.Key.MCPDefinition
 	case "plugin":
 		return foreignPluginName(row)
 	default:
@@ -642,12 +641,11 @@ func observedForeignRuntimeParents(sourceID, packageID string, runtimes []mcp.In
 		return parents
 	}
 	for _, runtime := range runtimes {
-		if runtime.Status != "running" || runtime.Ownership != "other-aact" || runtime.Key.Source != sourceID || runtime.Key.Package != packageID || runtime.Key.Target == "" {
+		if runtime.Status != "running" || runtime.Ownership != "other-aact" || !runtime.RuntimeShared ||
+			runtime.Key.Source != sourceID || runtime.Key.Package != packageID || runtime.Key.InstanceID == "" {
 			continue
 		}
-		parent := runtime.Key
-		parent.MCP = ""
-		parent.MCPDefinition = ""
+		parent := runtime.Key.Parent()
 		parents[parent] = append(parents[parent], runtime)
 	}
 	return parents
@@ -656,13 +654,23 @@ func observedForeignRuntimeParents(sourceID, packageID string, runtimes []mcp.In
 func observedForeignCapabilityInstance(packageID string, parent state.Key, runtimes []mcp.Instance, p catalog.Package, observedAt time.Time) viewmodel.CapabilityInstance {
 	const reason = foreignRuntimeManagementReason
 	row := viewmodel.CapabilityInstance{
-		Ref: config.InstanceRef{PackID: parent.Source, CapabilityID: packageID, Name: parent.Target},
+		Ref: config.InstanceRef{PackID: parent.Source, CapabilityID: packageID, Name: parent.Instance, InstanceID: parent.InstanceID},
 		Key: parent, Origin: "observed", ConfigStatus: "read-only", ConfigError: reason,
 		Ownership: "other-aact", ManagementReason: reason, Components: []viewmodel.ComponentStatus{}, MCPs: []viewmodel.RuntimeStatus{},
 	}
 	byChild := map[state.Key][]mcp.Instance{}
 	for _, runtime := range runtimes {
 		byChild[runtime.Key] = append(byChild[runtime.Key], runtime)
+	}
+	if len(runtimes) > 0 {
+		target := runtimes[0].Key.Target
+		for _, runtime := range runtimes[1:] {
+			if runtime.Key.Target != target {
+				target = ""
+				break
+			}
+		}
+		row.Key.Target = target
 	}
 	children := make([]state.Key, 0, len(byChild))
 	for child := range byChild {
@@ -758,7 +766,7 @@ func (s *Service) populateCompletionScope(ctx context.Context, p catalog.Package
 	var selectedDestinationIDs []string
 	selectionRecorded := false
 	for _, record := range records {
-		if record.Key == key && record.Selection != nil {
+		if record.Key == key.Parent() && record.Selection != nil {
 			selectionRecorded = true
 			selectedDestinationIDs = append(selectedDestinationIDs, record.Selection.DestinationIDs...)
 			break
@@ -837,7 +845,7 @@ func (s *Service) populateCompletionScope(ctx context.Context, p catalog.Package
 
 func completionScopeRelevant(key state.Key, records []state.ProfileRecord, installations []state.Installation) bool {
 	for _, record := range records {
-		if record.Key == key && record.Selection != nil {
+		if record.Key == key.Parent() && record.Selection != nil {
 			return true
 		}
 	}

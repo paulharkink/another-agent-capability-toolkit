@@ -38,6 +38,161 @@ func TestDirectInstallerReplacesRunningMCPs(t *testing.T) {
 	runVersionUpgradeMCPScenario(t, upgradeScenario{directInstaller: true})
 }
 
+func TestDirectInstallerMigratesLegacyInstanceIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses the Unix installer")
+	}
+	const targetVersion = "1.2.3"
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	packID, registration := "identity-upgrade-"+suffix, "identity-upgrade-"+suffix
+	imageBase := "aact-test/" + packID
+	oldImage, newImage := imageBase+":0.9.3", imageBase+":"+targetVersion
+	docker := func(args ...string) string {
+		t.Helper()
+		output, err := exec.CommandContext(t.Context(), "docker", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %s: %v: %s", args[0], err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", "aact-"+registration).Run()
+		ids, _ := exec.Command("docker", "ps", "--all", "--quiet", "--filter", "label=aact.registration_name="+registration).Output()
+		for _, id := range strings.Fields(string(ids)) {
+			_ = exec.Command("docker", "rm", "-f", id).Run()
+		}
+		_ = exec.Command("docker", "image", "rm", oldImage, newImage).Run()
+	})
+	fixturePath, err := filepath.Abs("../../testdata/mcp-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := fixtureWithPrefetchedPythonBase(t, fixturePath)
+	if err := os.WriteFile(filepath.Join(fixture, "profile.txt"), []byte("identity-upgrade-fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := filepath.Join(fixture, "Dockerfile")
+	contents, err := os.ReadFile(dockerfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dockerfile, append(contents, []byte("\nCOPY profile.txt /fixture/profile.txt\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	docker("build", "-t", oldImage, fixture)
+	docker("tag", oldImage, newImage)
+	arch := map[string]string{"aarch64": "arm64", "x86_64": "amd64"}[docker("info", "--format", "{{.Architecture}}")]
+	if arch == "" {
+		t.Fatal("unsupported fixture Docker architecture")
+	}
+	helper := filepath.Join(t.TempDir(), "handoff")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", helper, "./main/cmd/aact-vault-handoff")
+	build.Dir = filepath.Join("..", "..")
+	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build handoff: %v: %s", err, output)
+	}
+	versionFlags := fmt.Sprintf("-X=github.com/paulharkink/another-agent-capability-toolkit/main/internal/cli.Version=%s -X=github.com/paulharkink/another-agent-capability-toolkit/main/internal/versioninfo.Version=%s -X=github.com/paulharkink/another-agent-capability-toolkit/main/internal/versioninfo.ImageVersion=%s", targetVersion, targetVersion, targetVersion)
+	newBinary := buildIntegrationBinary(t, "identity-migration-installer-"+targetVersion, versionFlags)
+	binaryContents, err := os.ReadFile(newBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, root, _, _, releaseServer := startVersionInstallFixtureForVersion(t, targetVersion, "synthetic-identity-upgrade-password", true, binaryContents)
+	defer releaseServer.Close()
+	env := versionInstallEnvironment(t, root, releaseServer.URL+"/releases")
+	env = append(env, "AACT_VAULT_API_BIND_IP=", "AACT_VAULT_HANDOFF_HELPER="+helper)
+	store, err := state.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := store.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack := t.TempDir()
+	for _, path := range []string{filepath.Join(pack, "fixture"), filepath.Join(pack, "instances", "fixture")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(pack, "aact.toml"), fmt.Sprintf("schema_version = 1\npack_id = %q\n[instances]\nroot = \"./instances\"\n[[catalog]]\nid = \"fixture\"\nsource = \"./fixture\"\n", packID))
+	write(filepath.Join(pack, "fixture", "package.toml"), fmt.Sprintf("schema_version = 1\nid = \"fixture\"\nname = \"Fixture\"\n[[inputs]]\nname = \"local_port\"\ntype = \"integer\"\nconfig_key = \"mcp.local_port\"\n[[inputs]]\nname = \"registration_name\"\ntype = \"string\"\nconfig_key = \"mcp.registration_name\"\n[mcp]\nname = \"fixture\"\nruntime = \"docker\"\nrelease_image = %q\ntransport = \"streamable-http\"\ncontainer_port = 8765\nhost_port_input = \"local_port\"\nregistration_name_input = \"registration_name\"\nendpoint_path = \"/mcp\"\n", imageBase+":{aact_version}"))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	write(filepath.Join(pack, "instances", "fixture", "running.toml"), fmt.Sprintf("[mcp]\nlocal_port = %d\nregistration_name = %q\n", port, registration))
+	legacy := state.LegacyIdentityKey{Source: packID, Package: "fixture", Target: "running"}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
+	oldContainer := docker("run", "-d", "--name", "aact-"+registration, "-p", fmt.Sprintf("127.0.0.1:%d:8765", port),
+		"--label", "aact.managed=1", "--label", "aact.owner="+owner, "--label", "aact.key="+legacy.ID(),
+		"--label", "aact.source="+packID, "--label", "aact.package=fixture", "--label", "aact.target=running",
+		"--label", "aact.registration_name="+registration, "--label", "aact.url="+endpoint,
+		"--label", "aact.configured_host_port="+fmt.Sprint(port), "--label", "aact.container_port=8765", oldImage)
+	// This is the wire format saved by the old CLI, including its single-MCP
+	// key whose definition name was omitted.
+	if err := state.WriteJSON(filepath.Join(root, "manager", "instances.json"), map[string]any{
+		"version": 1, "instances": []map[string]any{{"key": legacy, "local": true, "name": "running"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSON(filepath.Join(root, "manager", "installations.json"), map[string]any{
+		"version": 1, "installations": []map[string]any{{
+			"key": legacy, "agent_id": "docker", "component": "runtime", "mode": "docker",
+			"destination": "aact-" + registration, "source_path": oldContainer, "url": endpoint, "last_action": "start",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	archive := installerArchiveWithNative(t, binaryContents, "identity migration upgrade fixture")
+	archiveName := fmt.Sprintf("aact_%s_%s_%s.tar.gz", targetVersion, runtime.GOOS, versionInstallerArch())
+	archivePath := filepath.Join(t.TempDir(), archiveName)
+	if err := os.WriteFile(archivePath, archive, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(archive)
+	write(filepath.Join(filepath.Dir(archivePath), "checksums.txt"), hex.EncodeToString(digest[:])+"  "+archiveName+"\n")
+	installer, err := filepath.Abs("../../install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(t.Context(), "/bin/sh", installer, "--version", targetVersion, "--local-archive", archivePath, "--install-dir", root)
+	command.Dir, command.Env = pack, env
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("direct installer failed: %v: %s", err, output)
+	}
+	current := docker("inspect", "--format", "{{.Id}}", "aact-"+registration)
+	if current == oldContainer {
+		t.Fatal("direct installer left legacy container running")
+	}
+	key := state.NewInstanceKey(owner, packID, "fixture", "running")
+	wantLabels := map[string]string{"aact.instance_id": key.InstanceID, "aact.instance_name": key.Instance, "aact.mcp_definition": "fixture", "aact.metadata_version": "2"}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(docker("inspect", "--format", "{{json .Config.Labels}}", current)), &labels); err != nil {
+		t.Fatal(err)
+	}
+	for label, want := range wantLabels {
+		if labels[label] != want {
+			t.Fatalf("replacement Docker label %s = %q, want %q", label, labels[label], want)
+		}
+	}
+	if _, exists := labels["aact.key"]; exists {
+		t.Fatal("replacement retained legacy identity label")
+	}
+	if err := mcp.Health(t.Context(), endpoint, "streamable-http"); err != nil {
+		t.Fatalf("replacement MCP not healthy: %v", err)
+	}
+}
+
 func TestVersionInstallContinuesWhenDefaultPackIsUnavailable(t *testing.T) {
 	runVersionUpgradeMCPScenario(t, upgradeScenario{unavailableDefault: true})
 }
@@ -339,10 +494,14 @@ ThreadingHTTPServer(('0.0.0.0',8765),H).serve_forever()
 	if scenario.nativeVault {
 		checkFixtureAuthentication(true)
 	}
-	foreignKey := state.Key{Source: "foreign-" + suffix, Package: "fixture", Target: "foreign"}
+	foreignOwner := "00000000000000000000000000000000"
+	foreignKey := state.NewInstanceKey(foreignOwner, "foreign-"+suffix, "fixture", "foreign")
+	foreignKey.Target, foreignKey.MCPDefinition = "foreign", "fixture"
 	foreignBefore := docker("run", "--detach", "--name", "aact-"+names[3],
-		"--label", "aact.managed=1", "--label", "aact.owner=00000000000000000000000000000000",
-		"--label", "aact.key="+foreignKey.ID(), "--label", "aact.source="+foreignKey.Source,
+		"--label", "aact.managed=1", "--label", "aact.owner="+foreignOwner,
+		"--label", "aact.metadata_version=2", "--label", "aact.runtime_shared=1",
+		"--label", "aact.instance_id="+foreignKey.InstanceID, "--label", "aact.instance_name="+foreignKey.Instance,
+		"--label", "aact.mcp_definition="+foreignKey.MCPDefinition, "--label", "aact.source="+foreignKey.Source,
 		"--label", "aact.package=fixture", "--label", "aact.target=foreign", image)
 	before := docker("inspect", "--format", "{{.Id}}", "aact-"+names[0])
 	otherBefore := docker("inspect", "--format", "{{.Id}}", "aact-"+names[2])
@@ -609,19 +768,17 @@ func migrateUpgradeFixtureVault(t *testing.T, executable, root string, info vaul
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := state.Open(root)
-	if err != nil {
+	if _, err := state.Open(root); err != nil {
 		t.Fatal(err)
 	}
-	keys := []state.Key{
+	keys := []state.LegacyIdentityKey{
 		{Source: "upgrade-test-" + suffix, Package: "fixture", Target: "running"},
 		{Source: "upgrade-test-" + suffix, Package: "fixture", Target: "stopped"},
 		{Source: "upgrade-other-" + suffix, Package: "fixture", Target: "other"},
 	}
+	instances := make([]map[string]any, 0, len(keys))
 	for i, key := range keys {
-		if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-			t.Fatal(err)
-		}
+		instances = append(instances, map[string]any{"key": key, "name": key.Target, "local": true})
 		value, err := json.Marshal(map[string]any{"version": 1, "values": map[string]string{"credential": "synthetic-" + names[i]}})
 		if err != nil {
 			t.Fatal(err)
@@ -629,6 +786,9 @@ func migrateUpgradeFixtureVault(t *testing.T, executable, root string, info vaul
 		if err := secrets.Put(key.ID(), "aact-private-inputs-v1", value); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := state.WriteJSON(filepath.Join(root, "manager", "instances.json"), map[string]any{"version": 1, "instances": instances}); err != nil {
+		t.Fatal(err)
 	}
 	command := exec.Command(executable, "--state-root", root, "--vault", path)
 	command.Stdin = strings.NewReader(string(password) + "\n")

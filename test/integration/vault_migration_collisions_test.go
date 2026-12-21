@@ -17,10 +17,10 @@ import (
 func TestVaultMigrationRejectsCollidingOldInstancesBeforeAnyWrites(t *testing.T) {
 	for _, collision := range []struct {
 		name          string
-		first, second state.Key
+		first, second state.LegacyIdentityKey
 	}{
-		{"different packs", state.Key{Source: "pack-a", Package: "example", Target: "ota"}, state.Key{Source: "pack-b", Package: "example", Target: "ota"}},
-		{"different environments", state.Key{Source: "pack-a", Package: "example", Environment: "one", Target: "ota"}, state.Key{Source: "pack-a", Package: "example", Environment: "two", Target: "ota"}},
+		{"different packs", state.LegacyIdentityKey{Source: "pack-a", Package: "example", Target: "ota"}, state.LegacyIdentityKey{Source: "pack-b", Package: "example", Target: "ota"}},
+		{"different environments", state.LegacyIdentityKey{Source: "pack-a", Package: "example", Environment: "one", Target: "ota"}, state.LegacyIdentityKey{Source: "pack-a", Package: "example", Environment: "two", Target: "ota"}},
 	} {
 		t.Run(collision.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -34,19 +34,15 @@ func TestVaultMigrationRejectsCollidingOldInstancesBeforeAnyWrites(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			third := state.Key{Source: "pack-c", Package: "unrelated", Target: "demo"}
-			for _, key := range []state.Key{collision.first, collision.second, third} {
-				if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			third := state.LegacyIdentityKey{Source: "pack-c", Package: "unrelated", Target: "demo"}
+			writeLegacyVaultInstances(t, root, collision.first, collision.second, third)
 			old := []byte(`{"version":1,"values":{"password":"fixture-password"}}`)
-			for _, key := range []state.Key{collision.first, third} {
+			for _, key := range []state.LegacyIdentityKey{collision.first, third} {
 				if err := secret.Put(key.ID(), "aact-private-inputs-v1", old); err != nil {
 					t.Fatal(err)
 				}
 			}
-			plaintext := filepath.Join(store.AuthDir(collision.second), "aact-private-inputs.json")
+			plaintext := filepath.Join(filepath.Join(root, "instances", collision.second.ID(), "auth"), "aact-private-inputs.json")
 			if err := os.MkdirAll(filepath.Dir(plaintext), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -93,8 +89,8 @@ func TestVaultMigrationRejectsCollidingOldInstancesBeforeAnyWrites(t *testing.T)
 			if data, err := os.ReadFile(plaintext); err != nil || !bytes.Equal(data, old) {
 				t.Fatalf("migration changed plaintext source: %v", err)
 			}
-			for _, key := range []state.Key{collision.first, collision.second, third} {
-				bindings, err := store.VaultInputBindings(key)
+			for _, key := range []state.LegacyIdentityKey{collision.first, collision.second, third} {
+				bindings, err := store.LegacyVaultMigrationBindings(key)
 				if err != nil || len(bindings) != 0 {
 					t.Fatalf("migration changed instance bindings: %v %v", bindings, err)
 				}
@@ -117,13 +113,10 @@ func TestVaultMigrationPreflightsEveryRecordBeforeWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var keys []state.Key
+			var keys []state.LegacyIdentityKey
 			for i := 0; i < 8; i++ {
-				key := state.Key{Source: "pack", Package: fmt.Sprintf("example%d", i), Target: "ota"}
+				key := state.LegacyIdentityKey{Source: "pack", Package: fmt.Sprintf("example%d", i), Target: "ota"}
 				keys = append(keys, key)
-				if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: "ota", Local: true}); err != nil {
-					t.Fatal(err)
-				}
 				old := []byte(`{"version":1,"values":{"password":"fixture-password"}}`)
 				if i == 7 && kind == "invalid source" {
 					old = []byte(`{"version":1,"values":{"password":true}}`)
@@ -132,13 +125,14 @@ func TestVaultMigrationPreflightsEveryRecordBeforeWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			writeLegacyVaultInstances(t, root, keys...)
 			if kind == "destination field" {
 				if err := secret.SaveEntryFields([]string{keys[7].Package, "target", "ota"}, map[string]any{"password": "different"}, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if kind == "destination binding" {
-				if err := store.SaveVaultInputBindings(keys[7], map[string]state.VaultInputBinding{"password": {Path: keys[7].Package + "/other/password"}}); err != nil {
+				if err := store.SaveLegacyVaultMigrationBindings(keys[7], map[string]state.VaultInputBinding{"password": {Path: keys[7].Package + "/other/password"}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -158,7 +152,7 @@ func TestVaultMigrationPreflightsEveryRecordBeforeWrites(t *testing.T) {
 				t.Fatalf("migration modified vault before rejecting %s: %v", kind, err)
 			}
 			for _, key := range keys[:7] {
-				bindings, err := store.VaultInputBindings(key)
+				bindings, err := store.LegacyVaultMigrationBindings(key)
 				if err != nil || len(bindings) != 0 {
 					t.Fatalf("migration changed unrelated binding: %v %v", bindings, err)
 				}

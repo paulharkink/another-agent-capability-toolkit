@@ -87,8 +87,7 @@ func (a *mcpAdapter) Register(ctx context.Context, scope Scope, request MCPReque
 		return MCPRegistrationResult{}, err
 	}
 	if proof := request.VerifiedForeignRegistration; proof != nil && a.supportsNativeJSONRegistration() {
-		parent := request.Key
-		parent.MCP, parent.MCPDefinition = "", ""
+		parent := request.Key.Parent()
 		if proof.ParentKeyID == "" || proof.ParentKeyID != parent.ID() ||
 			proof.RegistrationName == "" || proof.RegistrationName != request.Registration.Name ||
 			proof.URL == "" || proof.URL != request.Registration.URL {

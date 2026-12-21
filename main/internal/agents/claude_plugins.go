@@ -100,8 +100,17 @@ func (a *claudePluginAdapter) InstallPlugin(ctx context.Context, scope Scope, re
 		id = "claude"
 	}
 	marketName := "aact-" + request.Key.ID()[:12] + "-" + manifest.Name
-	pluginID := manifest.Name + "@" + marketName
 	market := filepath.Join(a.deps.Store.Root(), "generated", request.Key.ID(), "plugins", id, manifest.Name)
+	if request.ExistingMarketplace != nil {
+		marketName = request.ExistingMarketplace.ReleaseID
+		market = request.ExistingMarketplace.SourcePath
+	} else if request.Existing != nil {
+		if _, existingName, ok := strings.Cut(request.Existing.ReleaseID, "@"); ok {
+			marketName = existingName
+			market = request.Existing.SourcePath
+		}
+	}
+	pluginID := manifest.Name + "@" + marketName
 	inventory, err := a.pluginInventory(ctx, scope)
 	if err != nil {
 		return PluginInstallResult{}, err

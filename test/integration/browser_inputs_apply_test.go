@@ -76,7 +76,7 @@ func TestSavingBrowserInputsAppliesToRunningInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBackend(secrets)
-	key := state.Key{Source: "fixture", Package: "grafana", Target: "ot"}
+	key := fixtureRuntimeKey(t, store, "fixture", "grafana", "ot", "grafana")
 	runtime := &browserInputsRuntime{instance: mcp.Instance{Key: key, ID: "fixture", Status: "running", Ownership: "local"}}
 	var protocolFailure atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -197,7 +197,7 @@ func TestAuthenticateBrowserCredentialsStartsLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	key := state.Key{Source: "fixture", Package: "grafana", Target: "fresh"}
+	key := fixtureRuntimeKey(t, store, "fixture", "grafana", "fresh", "grafana")
 	runtime := &browserInputsRuntime{instance: mcp.Instance{Key: key, ID: "fixture", Status: "stopped", Ownership: "local"}}
 	var denied atomic.Bool
 	var healthFailure atomic.Bool

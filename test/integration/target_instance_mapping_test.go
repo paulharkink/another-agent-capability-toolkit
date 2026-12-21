@@ -249,7 +249,11 @@ func TestSharedInstanceIsExplicitAndCanExistWithoutTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 1 || !records[0].Key.SharedInstance || records[0].Key.Target != "" || records[0].Name != "fixture" {
+	instanceKey, err := store.LocalInstanceKey("fixture", p.ID, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].Key != instanceKey || records[0].Name != "fixture" {
 		t.Fatalf("incorrect shared instance record: %+v", records)
 	}
 	snapshot, err := svc.InstanceSnapshot(ctx, p.ID)
@@ -699,7 +703,7 @@ func TestResolvedVaultBindingsPersistWithInstanceConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
+	key := fixtureTargetKey(t, store, "fixture", "eve", "ota")
 	if err := store.SaveAnswers(key, map[string]any{"region": "eu"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1036,8 +1040,8 @@ vault_path = "clusters/${target}/password"
 	}
 	store.SetSecretBackend(secrets)
 	api := vault.NewAPI(secrets, nil)
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
-	runtime := &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: key}
+	key := fixtureTargetKey(t, store, "fixture", "eve", "ota")
+	runtime := &livePolicyRuntime{integratedRuntime: &integratedRuntime{store: store}, api: api, key: fixtureRuntimeKey(t, store, "fixture", "eve", "ota", "service")}
 	svc := app.New(config.Pack{ID: "fixture", Root: root, ProfileRoot: filepath.Join(root, "environments"), Catalog: []catalog.Package{p}}.LegacySource(), store, app.Options{Runtime: runtime})
 	ref := config.InstanceRef{PackID: "fixture", CapabilityID: "eve", Name: "ota"}
 	if err := svc.CreateInstance(ctx, ref); err != nil {
@@ -1096,6 +1100,17 @@ func TestSharedTargetsUseOneRuntime(t *testing.T) {
 	}
 	if len(running) != 1 {
 		t.Fatalf("two targets must share one runtime; observed %d", len(running))
+	}
+	if _, err := svc.RemoveInstance(ctx, app.InstanceRequest{Ref: config.InstanceRef{PackID: "fixture", CapabilityID: p.ID, Name: "windows", InstanceID: running[0].Key.InstanceID}}); err != nil {
+		t.Fatal(err)
+	}
+	afterRemoval, err := runtime.List(ctx)
+	if err != nil || len(afterRemoval) != 1 || afterRemoval[0].ID != running[0].ID || afterRemoval[0].Status != "running" {
+		t.Fatalf("removing one target disrupted the shared runtime: %+v (%v)", afterRemoval, err)
+	}
+	snapshot, err := svc.InstanceSnapshot(ctx, p.ID)
+	if err != nil || len(snapshot.ManagedInstances) != 1 || len(snapshot.ManagedInstances[0].Targets) != 1 || snapshot.ManagedInstances[0].Targets[0].Ref.Name != "wsl" {
+		t.Fatalf("shared instance or its remaining target was removed: %+v (%v)", snapshot.ManagedInstances, err)
 	}
 }
 

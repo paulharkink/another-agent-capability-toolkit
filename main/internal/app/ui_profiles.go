@@ -52,17 +52,7 @@ func (s *Service) UIInstanceRun(ctx context.Context, action string, key state.Ke
 	if err != nil {
 		return "", err
 	}
-	result, err := source.RunInstanceMCP(ctx, action, instanceRequestForStateKey(key), mcpNameForStateKey(key))
-	if result.LoginURL != "" {
-		return "Login URL: " + result.LoginURL, err
-	}
-	if err != nil {
-		return "", err
-	}
-	if len(result.Instances) > 0 {
-		return result.Instances[0].URL, nil
-	}
-	return result.Message, nil
+	return source.runConfigurationInstance(ctx, action, instanceRequestForStateKey(key), mcpNameForStateKey(key))
 }
 
 // UIRemoveRuntimeRecord removes one exact runtime identity. A live container
@@ -150,13 +140,14 @@ func (s *Service) UIProfileRun(ctx context.Context, action string, key state.Key
 }
 
 func instanceRequestForStateKey(key state.Key) InstanceRequest {
-	return InstanceRequest{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: key.Target}}
+	name := key.Target
+	if name == "" {
+		name = key.Instance
+	}
+	return InstanceRequest{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: name, InstanceID: key.InstanceID}, InstanceOnly: key.Target == ""}
 }
 
 func mcpNameForStateKey(key state.Key) string {
-	if key.MCP != "" {
-		return key.MCP
-	}
 	return key.MCPDefinition
 }
 
@@ -192,6 +183,10 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 	}
 	s.observationMu.Unlock()
 	snapshot.ObservationStale = stale
+	ownerID, err := s.Store.InstallationID()
+	if err != nil {
+		return snapshot, err
+	}
 
 	byKey := map[state.Key]*viewmodel.Instance{}
 	add := func(k state.Key) *viewmodel.Instance {
@@ -199,13 +194,13 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 			return profile
 		}
 		profile := &viewmodel.Instance{Key: k, Name: k.Package, RuntimeStatus: "never-started", Ownership: "local"}
+		if k.InstanceID != state.InstanceID(ownerID, k.Source, k.Package, k.Instance) {
+			profile.RuntimeStatus, profile.Ownership = "missing", "other-aact"
+		}
 		if k.Source == s.Source.ID {
 			for _, packageInfo := range s.Source.Catalog {
 				if packageInfo.ID == k.Package {
 					profileName := k.MCPDefinition
-					if profileName == "" {
-						profileName = k.MCP
-					}
 					for _, definition := range packageInfo.MCPDefinitions() {
 						if (len(packageInfo.MCPs) == 0 && profileName == "") || definition.Name == profileName {
 							profile.Transport = definition.Transport
@@ -248,7 +243,14 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 	}
 	priority := map[state.Key]int{}
 	running := map[state.Key]int{}
+	shareable := map[state.Key]bool{}
 	for _, instance := range instances {
+		if instance.Ownership == "other-aact" && !instance.RuntimeShared {
+			continue
+		}
+		if instance.Ownership == "other-aact" && instance.RuntimeShared && instance.Status == "running" {
+			shareable[instance.Key] = true
+		}
 		profile := add(instance.Key)
 		if instance.Status == "running" {
 			running[instance.Key]++
@@ -290,7 +292,7 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 		}
 		profile.CanStart = !stale && profile.Ownership == "local" && (profile.RuntimeStatus == "never-started" || profile.RuntimeStatus == "stopped" || profile.RuntimeStatus == "missing" || profile.RuntimeStatus == "exited")
 		profile.CanStop = !stale && profile.Ownership == "local" && profile.RuntimeStatus == "running"
-		profile.CanConfigureRegistrations = profile.URL != ""
+		profile.CanConfigureRegistrations = profile.URL != "" && (profile.Ownership != "other-aact" || (!stale && shareable[profile.Key]))
 		if !profile.CanStart {
 			switch {
 			case stale:
@@ -344,6 +346,8 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 		if !profile.CanConfigureRegistrations {
 			if profile.RuntimeStatus == "conflict" {
 				profile.RegistrationDisabledReason = "Multiple running containers claim this MCP definition"
+			} else if profile.Ownership == "other-aact" {
+				profile.RegistrationDisabledReason = "The Capability Instance is not currently shared by its owner"
 			} else {
 				profile.RegistrationDisabledReason = "No MCP endpoint is configured"
 			}
@@ -360,10 +364,16 @@ func (s *Service) UIInstanceSnapshot(ctx context.Context) (viewmodel.InstanceSna
 		if a.Package != b.Package {
 			return a.Package < b.Package
 		}
-		if a.Environment != b.Environment {
-			return a.Environment < b.Environment
+		if a.Instance != b.Instance {
+			return a.Instance < b.Instance
 		}
-		return a.Target < b.Target
+		if a.InstanceID != b.InstanceID {
+			return a.InstanceID < b.InstanceID
+		}
+		if a.Target != b.Target {
+			return a.Target < b.Target
+		}
+		return a.MCPDefinition < b.MCPDefinition
 	})
 	snapshot.Profiles = append([]viewmodel.Instance(nil), snapshot.Instances...)
 	return snapshot, nil

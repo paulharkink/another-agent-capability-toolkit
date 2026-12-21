@@ -86,6 +86,9 @@ func instanceStatusSummary(p viewmodel.CapabilityInstance) string {
 		status = "Unknown"
 	}
 	parts := []string{status}
+	if p.Origin == "observed" && p.Ownership == "other-aact" {
+		parts = append(parts, "Shared by another AACT installation")
+	}
 	for _, r := range p.MCPs {
 		status := r.MCPID + " " + r.Status
 		if label := authenticationDisplayStatus(r.AuthenticationStatus); label != "" {
@@ -145,6 +148,9 @@ func (m *Model) openInstanceCreation(c CapabilityRow) {
 	label, title := "Instance name", "New instance"
 	if m.creatingTargetReturn != nil {
 		label, title = "Target name", "New target"
+		if m.creatingTargetReturn.workspace.Managed != nil {
+			m.creatingInstance.InstanceID = m.creatingTargetReturn.workspace.Managed.Key.InstanceID
+		}
 	}
 	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: label, Type: "string", Required: true, Regex: "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"}}, nil)
 	m.form.SetTitle(title + " · " + c.Name)
@@ -153,21 +159,21 @@ func (m *Model) openInstanceCreation(c CapabilityRow) {
 	}
 }
 func (m *Model) packInstanceRequest(key state.Key) viewmodel.SetupRequest {
-	return viewmodel.SetupRequest{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: key.Target}}
+	return viewmodel.SetupRequest{Ref: instanceRefForKey(key)}
+}
+
+func instanceRefForKey(key state.Key) config.InstanceRef {
+	return config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: firstNonempty(key.Target, key.Instance), InstanceID: key.InstanceID}
 }
 
 func configurationRuntimeInstance(p viewmodel.CapabilityInstance, r viewmodel.RuntimeStatus, preview *viewmodel.SetupPreview) *viewmodel.Instance {
-	key := p.Key
-	if preview != nil && len(preview.MCPDefinitions) > 1 {
-		for _, d := range preview.MCPDefinitions {
-			if d.Name == r.MCPID {
-				if d.EnabledInput != "" || d.TokenInput != "" || d.TokenFileInput != "" || d.TokenEnvInput != "" || d.TokenHeader != "" || d.TokenContainerEnv != "" || len(d.Args) > 0 || len(d.EnvInputs) > 0 || len(d.SecretEnvInputs) > 0 {
-					key.MCPDefinition = d.Name
-				} else {
-					key.MCP = d.Name
-				}
-			}
-		}
+	key := r.Key
+	if key.Source == "" && preview != nil {
+		key = preview.MCPDefinitionKeys[r.MCPID]
+	}
+	if key.Source == "" {
+		key = p.Key
+		key.MCPDefinition = r.MCPID
 	}
 	row := &viewmodel.Instance{Key: key, Name: r.MCPID, URL: r.URL, RuntimeStatus: r.Status, AuthenticationStatus: r.AuthenticationStatus, Ownership: r.Ownership, ObservedAt: r.ObservedAt, ObservationStale: r.Stale}
 	row.CanStart = !r.Stale && r.Ownership == "local" && (r.Status == "stopped" || r.Status == "missing" || r.Status == "exited" || r.Status == "never-started")

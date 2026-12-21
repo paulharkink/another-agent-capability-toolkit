@@ -32,14 +32,8 @@ func TestVaultMigrationMovesManagedKubeconfigToProtectedTargetField(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := state.Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := state.Key{Source: "pack", Package: "cluster-inspector", Target: "laptop"}
-	if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-		t.Fatal(err)
-	}
+	key := state.LegacyIdentityKey{Source: "pack", Package: "cluster-inspector", Target: "laptop"}
+	writeLegacyVaultInstances(t, root, key)
 	old := []byte(`{"apiVersion":"v1","clusters":[]}`)
 	if err := secrets.Put(key.ID(), "managed-kubeconfig", old); err != nil {
 		t.Fatal(err)
@@ -70,15 +64,9 @@ func TestVaultMigrationPreflightsConflictingManagedKubeconfigs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := state.Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys := []state.Key{{Source: "one", Package: "cluster-inspector", Target: "laptop"}, {Source: "two", Package: "cluster-inspector", Target: "laptop"}}
+	keys := []state.LegacyIdentityKey{{Source: "one", Package: "cluster-inspector", Target: "laptop"}, {Source: "two", Package: "cluster-inspector", Target: "laptop"}}
+	writeLegacyVaultInstances(t, root, keys...)
 	for i, key := range keys {
-		if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-			t.Fatal(err)
-		}
 		if err := secrets.Put(key.ID(), "managed-kubeconfig", []byte{byte('a' + i)}); err != nil {
 			t.Fatal(err)
 		}
@@ -110,14 +98,8 @@ func TestVaultMigrationPreflightsCollisionWithOrdinaryInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := state.Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := state.Key{Source: "pack", Package: "cluster-inspector", Target: "laptop"}
-	if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
-		t.Fatal(err)
-	}
+	key := state.LegacyIdentityKey{Source: "pack", Package: "cluster-inspector", Target: "laptop"}
+	writeLegacyVaultInstances(t, root, key)
 	if err := secrets.Put(key.ID(), "managed-kubeconfig", []byte("managed")); err != nil {
 		t.Fatal(err)
 	}

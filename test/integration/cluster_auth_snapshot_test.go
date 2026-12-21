@@ -69,10 +69,11 @@ func TestClusterSnapshotRespectsSelectedSavedCredentials(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	key, err := store.ResolveInstanceKey(ref.PackID, ref.CapabilityID, ref.Name)
+	key, err := store.LocalInstanceKey(ref.PackID, ref.CapabilityID, ref.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
+	key.Target = ref.Name
 	const managed = `{"mode":"openshift","kubeconfig":{"apiVersion":"v1","kind":"Config","clusters":[{"name":"fixture","cluster":{"server":"https://cluster.test"}}],"users":[{"name":"fixture","user":{"token":"fixture-cluster-token"}}],"contexts":[{"name":"fixture","context":{"cluster":"fixture","user":"fixture"}}],"current-context":"fixture"}}`
 	if err := secrets.SaveEntryFields(vault.ClusterInspectorCredentialEntry(key.Target), map[string]any{vault.ClusterInspectorCredentialField: managed}, nil); err != nil {
 		t.Fatal(err)
@@ -86,7 +87,9 @@ func TestClusterSnapshotRespectsSelectedSavedCredentials(t *testing.T) {
 		io.WriteString(w, `{"authenticated":true}`)
 	}))
 	defer server.Close()
-	runtime.instances = []mcp.Instance{{Key: key, ID: "fixture", Status: "running", Ownership: "local", URL: server.URL + "/mcp"}}
+	child := key
+	child.MCPDefinition = "cluster-inspector"
+	runtime.instances = []mcp.Instance{{Key: child, ID: "fixture", Status: "running", Ownership: "local", URL: server.URL + "/mcp"}}
 
 	preview, err := svc.PreviewInstance(ctx, app.InstanceRequest{Ref: ref})
 	if err != nil || !preview.Configured {

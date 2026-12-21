@@ -123,16 +123,17 @@ func TestDockerBrowserAuthenticationSurvivesMCPReplacement(t *testing.T) {
 	manager := mcp.NewDockerRuntime(database)
 	manager.VaultTokenIssuer = vaultStore
 	manager.VaultHandoffHelperPath = helperBinary
-	key := state.Key{Source: fmt.Sprintf("browser-replacement-%d", time.Now().UnixNano()), Package: "fixture", Environment: "synthetic", Target: "replacement", MCPDefinition: "authenticated-api"}
 	owner, err := database.InstallationID()
 	if err != nil {
 		t.Fatal(err)
 	}
+	key := state.NewInstanceKey(owner, fmt.Sprintf("browser-replacement-%d", time.Now().UnixNano()), "fixture", "replacement")
+	key.Target, key.MCPDefinition = "replacement", "authenticated-api"
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
 		_ = manager.Stop(cleanupCtx, key)
-		containers, _ := exec.CommandContext(cleanupCtx, "docker", "container", "ls", "--all", "--quiet", "--filter", "label=aact.key="+key.ID(), "--filter", "label=aact.owner="+owner).Output()
+		containers, _ := exec.CommandContext(cleanupCtx, "docker", "container", "ls", "--all", "--quiet", "--filter", "label=aact.instance_id="+key.InstanceID, "--filter", "label=aact.owner="+owner).Output()
 		for _, container := range strings.Fields(string(containers)) {
 			_ = exec.CommandContext(cleanupCtx, "docker", "rm", "--force", container).Run()
 		}

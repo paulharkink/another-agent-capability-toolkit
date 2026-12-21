@@ -10,6 +10,8 @@ starting it does not scan repositories. Configure the Polyrepo instance's MCP
 port and the address of the local OpenCode service as seen from the container.
 Choose a distinct MCP registration name and local port for each gateway when
 machines share a Docker engine, as WSL and Windows can with Docker Desktop.
+Keep **Allow other AACT installations to use this instance** disabled for each
+gateway so each installation uses its own local OpenCode configuration.
 For each remote target, configure its OpenCode service address and, when needed,
 its password. The local service password is an instance setting when needed.
 Passwords are stored in AACT Vault and provided to the gateway through AACT's

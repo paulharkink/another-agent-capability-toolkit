@@ -98,7 +98,7 @@ func (s *Service) UIAgentManagement(ctx context.Context) ([]viewmodel.AgentManag
 				}
 				continue
 			}
-			profile := strings.Join([]string{record.Key.Source, record.Key.Package, record.Key.Environment, record.Key.Target}, " / ")
+			profile := strings.Join([]string{record.Key.Source, record.Key.Package, record.Key.Instance}, " / ")
 			if !registrations[profile] {
 				row.Registrations = append(row.Registrations, profile)
 				registrations[profile] = true

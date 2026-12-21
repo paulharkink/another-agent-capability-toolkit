@@ -136,10 +136,11 @@ func TestManagedClusterInspectorDockerApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := store.ResolveInstanceKey(source.ID, "cluster-inspector", instance)
+	key, err := store.LocalInstanceKey(source.ID, "cluster-inspector", instance)
 	if err != nil {
 		t.Fatal(err)
 	}
+	key.Target = instance
 	authDir, err := store.EnsureAuthDir(key)
 	if err != nil {
 		t.Fatal(err)

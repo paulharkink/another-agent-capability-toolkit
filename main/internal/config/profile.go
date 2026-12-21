@@ -14,6 +14,7 @@ type InstanceRef struct {
 	PackID       string `json:"pack_id"`
 	CapabilityID string `json:"capability_id"`
 	Name         string `json:"name"`
+	InstanceID   string `json:"instance_id,omitempty"`
 }
 
 // ProfileRef is retained for callers migrating from the former terminology.

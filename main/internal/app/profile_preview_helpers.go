@@ -12,13 +12,9 @@ import (
 
 func hasAllMCPRegistrations(p catalog.Package, rows []state.Installation, key state.Key, agentID string) bool {
 	for _, definition := range p.MCPDefinitions() {
-		mcpID := ""
-		if len(p.MCPs) > 0 {
-			mcpID = definition.Name
-		}
 		found := false
 		for _, row := range rows {
-			if sameCapabilityKey(row.Key, key) && row.Key.MCP == mcpID && row.AgentID == agentID && row.Component == "mcp" {
+			if sameCapabilityKey(row.Key, key) && row.Key.MCPDefinition == definition.Name && row.AgentID == agentID && row.Component == "mcp" {
 				found = true
 				break
 			}
@@ -41,7 +37,7 @@ func activeRegistrationName(p catalog.Package, rows []state.Installation, key st
 	name := ""
 	for _, row := range rows {
 		if !sameCapabilityKey(row.Key, key) || row.Component != "mcp" || row.RegistrationName == "" ||
-			(row.Key.MCP != "" && row.Key.MCP != definitions[0].Name) {
+			row.Key.MCPDefinition != definitions[0].Name {
 			continue
 		}
 		if name != "" && name != row.RegistrationName {

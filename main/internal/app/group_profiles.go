@@ -33,13 +33,35 @@ func (s *Service) UIGroupProfileSnapshot(ctx context.Context) (viewmodel.GroupPr
 	byRef := make(map[config.InstanceRef]viewmodel.CapabilityInstance)
 	for capabilityID, snapshot := range instances {
 		for _, instance := range snapshot.Instances {
-			byRef[instance.Ref] = instance
-			member := memberFromInstance(instance)
-			out.Candidates = append(out.Candidates, member)
+			ref := instance.Ref
+			ref.InstanceID = ""
+			previous, exists := byRef[ref]
+			if !exists {
+				byRef[ref] = instance
+				continue
+			}
+			p, err := s.packageByID(ref.CapabilityID)
+			if err != nil {
+				return out, err
+			}
+			preferLocal, err := s.preferLocalInstance(p, ref)
+			if err != nil {
+				return out, err
+			}
+			if preferLocal == (instance.Ownership != "other-aact") && previous.Ownership != instance.Ownership {
+				byRef[ref] = instance
+			} else if !preferLocal && previous.Ownership == "other-aact" && instance.Ownership == "other-aact" {
+				previous.ConfigStatus = "invalid"
+				previous.ConfigError = "More than one shared instance matches this target"
+				byRef[ref] = previous
+			}
 		}
 		for _, message := range snapshot.Errors {
 			out.Errors = append(out.Errors, capabilityID+": "+message)
 		}
+	}
+	for _, instance := range byRef {
+		out.Candidates = append(out.Candidates, memberFromInstance(instance))
 	}
 	sort.Slice(out.Candidates, func(i, j int) bool {
 		a, b := out.Candidates[i].Ref, out.Candidates[j].Ref
@@ -110,6 +132,9 @@ func (s *Service) UISetGroupProfile(ctx context.Context, update viewmodel.GroupP
 	candidates := make(map[config.InstanceRef]bool, len(snapshot.Candidates))
 	for _, candidate := range snapshot.Candidates {
 		candidates[candidate.Ref] = true
+		ref := candidate.Ref
+		ref.InstanceID = ""
+		candidates[ref] = true
 	}
 	members := make([]state.GroupProfileMember, 0, len(update.Members))
 	seen := make(map[config.InstanceRef]bool)
@@ -120,6 +145,7 @@ func (s *Service) UISetGroupProfile(ctx context.Context, update viewmodel.GroupP
 		if member.PackID != s.Source.ID || !candidates[member] {
 			return fmt.Errorf("Capability Instance %s/%s is not in the active Pack", member.CapabilityID, member.Name)
 		}
+		member.InstanceID = ""
 		if seen[member] {
 			return fmt.Errorf("duplicate Capability Instance %s/%s", member.CapabilityID, member.Name)
 		}
@@ -187,7 +213,7 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 	if only != nil {
 		found := false
 		for _, member := range selected.Members {
-			if member.Ref == *only {
+			if groupProfileRefMatches(member.Ref, *only) {
 				found = true
 				break
 			}
@@ -213,7 +239,7 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 		}
 	}
 	for _, member := range selected.Members {
-		if only != nil && member.Ref != *only {
+		if only != nil && !groupProfileRefMatches(member.Ref, *only) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -231,6 +257,17 @@ func (s *Service) launchGroupProfile(ctx context.Context, name string, only *con
 			continue
 		case "needs input":
 			result.Status, result.Error = "needs-input", member.Error
+			appendResult(member, result)
+			continue
+		}
+		if member.ConfigStatus == "read-only" {
+			result.Status = "ready"
+			for _, runtime := range member.MCPs {
+				if runtime.Status != "running" {
+					result.Status = "not-ready"
+				}
+				result.MCPs = append(result.MCPs, viewmodel.GroupProfileRuntimeResult{CapabilityID: member.Ref.CapabilityID, InstanceName: member.Ref.Name, MCPName: runtime.MCPID, Status: runtime.Status, URL: runtime.URL})
+			}
 			appendResult(member, result)
 			continue
 		}
@@ -425,6 +462,13 @@ func groupProfileMembers(refs []config.InstanceRef, byRef map[config.InstanceRef
 		members = append(members, memberFromInstance(instance))
 	}
 	return members
+}
+
+func groupProfileRefMatches(actual, requested config.InstanceRef) bool {
+	if requested.InstanceID == "" {
+		actual.InstanceID = ""
+	}
+	return actual == requested
 }
 
 func memberFromInstance(instance viewmodel.CapabilityInstance) viewmodel.GroupProfileMember {

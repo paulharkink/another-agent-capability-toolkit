@@ -13,22 +13,13 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/render"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 )
 
 // UIScanCapabilityGenerator runs the capability's declared generator against
 // the current form draft without saving the draft or installing a skill.
 func (s *Service) UIScanCapabilityGenerator(ctx context.Context, q viewmodel.SetupInstallRequest) (map[string]any, error) {
-	var p catalog.Package
-	var instance config.Instance
-	var key state.Key
-	var err error
-	if q.InstanceOnly {
-		p, instance, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
-	} else {
-		p, instance, key, err = s.loadInstance(q.Ref)
-	}
+	p, instance, key, err := s.loadRequestedInstance(ctx, InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly})
 	if err != nil {
 		return nil, err
 	}
@@ -168,21 +159,51 @@ func (s *Service) UISetupPreview(ctx context.Context, q viewmodel.SetupRequest) 
 	if err != nil {
 		return viewmodel.SetupPreview{}, err
 	}
-	if !p.HasMCP() {
-		return s.PreviewInstance(ctx, InstanceRequest{Ref: q.Ref})
+	if p.HasMCP() && !q.InstanceOnly {
+		local, err := s.preferLocalInstance(p, q.Ref)
+		if err != nil {
+			return viewmodel.SetupPreview{}, err
+		}
+		if !local {
+			parent, _, observed, observeErr := s.observedForeignParent(ctx, s.Source.ID, p.ID, q.Ref.Name, q.Ref.InstanceID)
+			if observeErr != nil {
+				return viewmodel.SetupPreview{}, observeErr
+			}
+			if observed {
+				return s.observedForeignSetupPreview(ctx, p, parent)
+			}
+		}
 	}
-	target := q.Target
-	if target == "" {
-		target = q.Ref.Name
+	request := InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly}
+	p, instance, key, err := s.loadRequestedInstance(ctx, request)
+	if err != nil {
+		return viewmodel.SetupPreview{}, err
 	}
-	parent, _, observed, observeErr := s.observedForeignParent(ctx, s.Source.ID, p.ID, target, q.Environment)
-	if observeErr != nil {
-		return viewmodel.SetupPreview{}, observeErr
+	return s.previewLoadedInstance(ctx, request, p, instance, key)
+}
+
+// Prefer the exact local ID when explicitly selected. Without an ID, a saved
+// local instance takes precedence over a foreign instance with the same name.
+func (s *Service) preferLocalInstance(p catalog.Package, ref config.InstanceRef) (bool, error) {
+	localRef := ref
+	localRef.InstanceID = ""
+	key, err := s.localTargetKey(p, localRef)
+	if err != nil {
+		return false, err
 	}
-	if observed {
-		return s.observedForeignSetupPreview(ctx, p, parent)
+	if ref.InstanceID != "" {
+		return ref.InstanceID == key.InstanceID, nil
 	}
-	return s.PreviewInstance(ctx, InstanceRequest{Ref: q.Ref})
+	records, err := s.Store.Instances()
+	if err != nil {
+		return false, err
+	}
+	for _, record := range records {
+		if record.Key.Parent() == key.Parent() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // UISaveInputs persists ordinary answers and private secret inputs without
@@ -193,17 +214,12 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 		return invalid(errors.New("instance reference (Capability Pack, capability, and instance) is required"))
 	}
 	return s.Store.WithLock(ctx, func() (result error) {
-		var p catalog.Package
-		var instance config.Instance
-		var key state.Key
-		var err error
-		if q.InstanceOnly {
-			p, instance, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
-		} else {
-			p, instance, key, err = s.loadInstance(q.Ref)
-		}
+		p, instance, key, err := s.loadRequestedInstance(ctx, InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly})
 		if err != nil {
 			return err
+		}
+		if q.RuntimeShared != nil && !p.HasMCP() {
+			return invalid(errors.New("runtime sharing applies to capabilities with an MCP"))
 		}
 		if err := s.rejectForeignRuntimeMutation(ctx, key); err != nil {
 			return err
@@ -325,6 +341,11 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 			return fmt.Errorf("running Vault access could not be updated; shared access changes were not saved: %w", err)
 		}
 		bindingsCommitted = true
+		if q.RuntimeShared != nil {
+			if err := s.Store.SetRuntimeSharing(key, *q.RuntimeShared); err != nil {
+				return fmt.Errorf("could not save runtime sharing: %w", err)
+			}
+		}
 		for _, definition := range p.MCPDefinitions() {
 			if definition.BrowserController == nil || len(definition.BrowserController.When) == 0 {
 				continue
@@ -343,7 +364,7 @@ func (s *Service) UISaveInputs(ctx context.Context, q viewmodel.SetupInstallRequ
 				}
 				cp := p
 				cp.MCP, cp.MCPs = &definition, nil
-				updated, err := s.startConfigurationProfile(ctx, cp, instance, child, activeInputValues(p.Inputs, values, groups), false, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
+				updated, err := s.startConfigurationProfile(ctx, cp, instance, key, child, activeInputValues(p.Inputs, values, groups), false, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
 				if err != nil {
 					return &savedInputsAttention{cause: fmt.Errorf("the running MCP could not be updated; if it stopped, start it again: %w", err)}
 				}
@@ -458,23 +479,13 @@ func (s *Service) UISaveInstanceSettings(ctx context.Context, q viewmodel.SetupI
 		if err != nil {
 			return result, err
 		}
-		var p catalog.Package
-		var key state.Key
-		if q.InstanceOnly {
-			p, _, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
-		} else {
-			p, _, key, err = s.loadInstance(q.Ref)
-		}
+		_, _, key, err := s.loadRequestedInstance(ctx, InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly})
 		if err != nil {
 			return result, err
 		}
 		installed := false
 		for _, row := range rows {
-			belongs := sameCapabilityKey(row.Key, key)
-			if p.InstanceMapping() == "shared" && row.Key.Source == key.Source && row.Key.Package == key.Package {
-				belongs = true
-			}
-			if belongs && row.AgentID != "" && row.AgentID != "docker" && row.Component != "runtime" {
+			if sameCapabilityKey(row.Key, key) && row.AgentID != "" && row.AgentID != "docker" && row.Component != "runtime" {
 				installed = true
 				break
 			}
@@ -503,21 +514,26 @@ func (s *Service) UIInstallAgents(ctx context.Context, q viewmodel.SetupInstallR
 	if err != nil {
 		return viewmodel.OperationResult{}, err
 	}
-	if parent, runtimes, observed, observeErr := s.observedForeignInstall(ctx, p, q.Ref.Name, q.Environment); !q.InstanceOnly && observeErr != nil {
-		return viewmodel.OperationResult{}, observeErr
-	} else if !q.InstanceOnly && observed {
-		return s.ApplyInstance(ctx, InstanceRequest{
-			Ref: q.Ref, ItemIDs: q.ItemIDs, DestinationIDs: q.DestinationIDs,
-			Uninstall: q.Uninstall, InstallOnly: true,
-			observedForeign: &observedForeignAgentInstall{Parent: parent, Runtimes: runtimes},
-		})
+	if p.HasMCP() && !q.InstanceOnly {
+		local, err := s.preferLocalInstance(p, q.Ref)
+		if err != nil {
+			return viewmodel.OperationResult{}, err
+		}
+		if !local {
+			parent, runtimes, observed, observeErr := s.observedForeignInstall(ctx, p, q.Ref.Name, q.Ref.InstanceID)
+			if observeErr != nil {
+				return viewmodel.OperationResult{}, observeErr
+			}
+			if observed {
+				return s.ApplyInstance(ctx, InstanceRequest{
+					Ref: q.Ref, ItemIDs: q.ItemIDs, DestinationIDs: q.DestinationIDs,
+					Uninstall: q.Uninstall, InstallOnly: true,
+					observedForeign: &observedForeignAgentInstall{Parent: parent, Runtimes: runtimes},
+				})
+			}
+		}
 	}
-	var key state.Key
-	if q.InstanceOnly {
-		p, _, key, err = s.loadSharedInstance(ctx, q.Ref.CapabilityID)
-	} else {
-		p, _, key, err = s.loadInstance(q.Ref)
-	}
+	p, _, key, err := s.loadRequestedInstance(ctx, InstanceRequest{Ref: q.Ref, InstanceOnly: q.InstanceOnly})
 	if err != nil {
 		return viewmodel.OperationResult{}, err
 	}
@@ -572,7 +588,7 @@ func (s *Service) UIUninstallSkillOnly(ctx context.Context, q viewmodel.SkillOnl
 	}
 	installed := map[string]bool{}
 	for _, row := range rows {
-		if row.Key.Source == key.Source && row.Key.Package == key.Package && row.Key.Target == key.Target && row.Component == "skill" {
+		if sameCapabilityKey(row.Key, key) && row.Component == "skill" {
 			installed[row.AgentID] = true
 		}
 	}

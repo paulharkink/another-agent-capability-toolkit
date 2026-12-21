@@ -136,10 +136,8 @@ type = "secret"
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "eve", Target: "ota"}
-	if err := st.RecordInstance(state.InstanceRecord{Key: key, Name: "ota", Local: true}); err != nil {
-		t.Fatal(err)
-	}
+	key := state.LegacyIdentityKey{Source: "fixture", Package: "eve", Target: "ota"}
+	writeLegacyVaultInstances(t, root, key)
 	old, _ := json.Marshal(map[string]any{"version": 1, "values": map[string]any{"list": []string{"a", "a\"b", `c\d`, "line\nbreak", "こんにちは 🌍", "", "a"}, "numbers": []int64{9007199254740993, 7}, "flags": []bool{true, false}, "scalar": `["literal"]`}})
 	if err := v.Put(key.ID(), "aact-private-inputs-v1", old); err != nil {
 		t.Fatal(err)
@@ -159,6 +157,9 @@ type = "secret"
 	}
 	if _, found, err := v.Get(key.ID(), "aact-private-inputs-v1"); err != nil || found {
 		t.Fatalf("old record remains after migration: found=%v err=%v", found, err)
+	}
+	if err := st.MigrateIdentities(context.Background(), nil); err != nil {
+		t.Fatal(err)
 	}
 	st.SetSecretBackend(v)
 	svc := app.New(config.Pack{ID: "fixture", Root: capabilityDir, ProfileRoot: filepath.Join(capabilityDir, "environments"), Catalog: []catalog.Package{pkg}}.LegacySource(), st, app.Options{Runtime: &integratedRuntime{store: st}})

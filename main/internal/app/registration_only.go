@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 )
 
@@ -31,7 +32,7 @@ func (s *Service) registrationTimeoutForKey(key state.Key) int {
 		for _, p := range s.Source.Catalog {
 			if p.ID == key.Package {
 				for _, definition := range p.MCPDefinitions() {
-					if (len(p.MCPs) == 0 && key.MCP == "") || definition.Name == key.MCP {
+					if definition.Name == key.MCPDefinition {
 						return registrationTimeoutMS(&definition)
 					}
 				}
@@ -39,6 +40,54 @@ func (s *Service) registrationTimeoutForKey(key state.Key) int {
 		}
 	}
 	return 30000
+}
+
+func (s *Service) resolveRegistrationKey(ctx context.Context, ref config.InstanceRef, requested state.Key, removing bool) (state.Key, *mcp.Instance, error) {
+	if requested.InstanceID != "" {
+		if requested.Source != ref.PackID || requested.Package != ref.CapabilityID || (ref.InstanceID != "" && ref.InstanceID != requested.InstanceID) {
+			return state.Key{}, nil, invalid(errors.New("registration request identifies different Capability Instances"))
+		}
+		ref.InstanceID = requested.InstanceID
+		// Removing a recorded local agent binding does not require the remote
+		// runtime to remain shared, reachable, or present.
+		if removing && requested.MCPDefinition != "" {
+			return requested, nil, nil
+		}
+	}
+	p, err := s.packageByID(ref.CapabilityID)
+	if err != nil {
+		return state.Key{}, nil, err
+	}
+	definition, err := selectMCPProfile(p, requested.MCPDefinition)
+	if err != nil {
+		return state.Key{}, nil, invalid(err)
+	}
+	local, err := s.preferLocalInstance(p, ref)
+	if err != nil {
+		return state.Key{}, nil, err
+	}
+	if !removing && !local {
+		_, children, found, err := s.observedForeignInstall(ctx, p, ref.Name, ref.InstanceID)
+		if err != nil {
+			return state.Key{}, nil, err
+		}
+		if found {
+			child, ok := children[definition.Name]
+			if !ok || (requested.MCPDefinition != "" && requested != child.Key) {
+				return state.Key{}, nil, invalid(errors.New("selected shared MCP is no longer available"))
+			}
+			return child.Key, &child, nil
+		}
+	}
+	key, err := s.localTargetKey(p, ref)
+	if err != nil {
+		return state.Key{}, nil, err
+	}
+	key = mcpDefinitionKey(key, p, definition)
+	if requested.MCPDefinition != "" && requested != key {
+		return state.Key{}, nil, invalid(errors.New("selected MCP does not match the configured instance"))
+	}
+	return key, nil, nil
 }
 
 // ConfigureRegistrations changes only local agent registration files and this
@@ -59,18 +108,19 @@ func (s *Service) ConfigureRegistrations(ctx context.Context, q RegistrationRequ
 	if q.URL == "" && len(q.ExternalURLs) == 0 {
 		return out, invalid(errors.New("MCP endpoint URL is required"))
 	}
-	q.Key, err = s.Store.ResolveProfileKey(q.Ref.PackID, q.Ref.CapabilityID, q.Ref.Name)
+	var shared *mcp.Instance
+	q.Key, shared, err = s.resolveRegistrationKey(ctx, q.Ref, q.Key, false)
 	if err != nil {
 		return out, err
 	}
-	if q.Key.Source == s.Source.ID {
-		p, lookupErr := s.packageByID(q.Key.Package)
-		if lookupErr != nil {
-			return out, invalid(fmt.Errorf("cannot attach this MCP without its Capability Pack catalog entry; locate the pack directory first: %w", lookupErr))
-		}
-		if len(p.MCPDefinitions()) > 1 && q.URL != "" && len(q.ExternalURLs) == 0 {
-			return out, invalid(errors.New("multi-MCP capability requires a separately keyed endpoint for each definition"))
-		}
+	if q.URL == "" {
+		q.URL = q.ExternalURLs[q.Key.MCPDefinition]
+	}
+	if err := validateEndpointURL(q.URL); err != nil {
+		return out, invalid(err)
+	}
+	if shared != nil && q.URL != shared.URL {
+		return out, invalid(errors.New("endpoint differs from the selected shared MCP"))
 	}
 	desired := make(map[string]agents.Environment, len(q.Agents))
 	desiredManagers := make(map[string]agents.MCPManager, len(q.Agents))
@@ -98,6 +148,33 @@ func (s *Service) ConfigureRegistrations(ctx context.Context, q RegistrationRequ
 		rows, err := s.Store.Installations()
 		if err != nil {
 			return err
+		}
+		registrationName := s.registrationName(q.Key)
+		if shared != nil {
+			// Confirm the owner's sharing policy before changing local agents.
+			_, latest, err := s.resolveRegistrationKey(ctx, q.Ref, q.Key, false)
+			if err != nil {
+				return err
+			}
+			if latest == nil || latest.ID != shared.ID || latest.URL != shared.URL || latest.RegistrationName != shared.RegistrationName {
+				return invalid(errors.New("shared MCP changed; refresh before configuring registrations"))
+			}
+			registrationName = latest.RegistrationName
+		} else {
+			for _, row := range rows {
+				if row.Key == q.Key && row.Component == "mcp" && row.RegistrationName != "" {
+					registrationName = row.RegistrationName
+					break
+				}
+			}
+			if observed, err := s.Options.Runtime.List(ctx); err == nil {
+				for _, runtime := range observed {
+					if runtime.Key == q.Key && runtime.Ownership == "local" && runtime.RegistrationName != "" {
+						registrationName = runtime.RegistrationName
+						break
+					}
+				}
+			}
 		}
 		// Registration-only setup with no local runtime or prior local
 		// registration is an explicit attach. A ledger record for an owned
@@ -168,7 +245,7 @@ func (s *Service) ConfigureRegistrations(ctx context.Context, q RegistrationRequ
 			for _, row := range rows {
 				if row.Key == q.Key && row.Component == "mcp" && row.AgentID == env.ID &&
 					row.Destination == env.ConfigPath && row.URL == q.URL &&
-					row.Transport == q.Transport && row.TimeoutMS == timeoutMS && row.RegistrationName == registrationName(q.Key) {
+					row.Transport == q.Transport && row.TimeoutMS == timeoutMS && row.RegistrationName == registrationName {
 					unchanged = true
 					break
 				}
@@ -179,7 +256,7 @@ func (s *Service) ConfigureRegistrations(ctx context.Context, q RegistrationRequ
 			env = s.ownedEnvironment(env, rows)
 			manager := desiredManagers[identity]
 			scope := desiredScopes[identity]
-			registration := agents.Registration{Name: registrationName(q.Key), URL: q.URL, Transport: q.Transport, TimeoutMS: timeoutMS}
+			registration := agents.Registration{Name: registrationName, URL: q.URL, Transport: q.Transport, TimeoutMS: timeoutMS}
 			files, err := snapshotRegistration(env)
 			var effect agents.MCPRegistrationResult
 			if err == nil {

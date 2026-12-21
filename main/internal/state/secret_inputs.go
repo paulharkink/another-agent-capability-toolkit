@@ -19,8 +19,8 @@ type nativeSecretBackend interface {
 }
 
 func defaultInputEntry(k Key) []string {
-	if k.SharedInstance {
-		return []string{k.Package, "instance", k.Package}
+	if k.Target == "" {
+		return []string{k.Package, "instance", k.Instance}
 	}
 	return []string{k.Package, "target", k.Target}
 }

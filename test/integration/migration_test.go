@@ -124,7 +124,12 @@ runtime="docker"
 	if e != nil || len(rows) != 1 {
 		t.Fatalf("%#v %v", rows, e)
 	}
-	key := state.Key{Source: "fixture-source", Package: "inspect", Environment: "demo", Target: "sample"}
+	owner, e := store.InstallationID()
+	if e != nil {
+		t.Fatal(e)
+	}
+	key := state.NewInstanceKey(owner, "fixture-source", "inspect", "sample")
+	key.Target = "sample"
 	if store.AuthDir(key) != authPath {
 		t.Fatalf("%s", store.AuthDir(key))
 	}

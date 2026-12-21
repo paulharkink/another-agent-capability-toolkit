@@ -19,54 +19,34 @@ import (
 )
 
 type Key struct {
-	Source         string `json:"source"`
-	Package        string `json:"package"`
-	Environment    string `json:"environment"`
-	Target         string `json:"target"`
-	MCP            string `json:"mcp,omitempty"`
-	MCPDefinition  string `json:"mcp_definition,omitempty"`
-	SharedInstance bool   `json:"shared_instance,omitempty"`
+	Source        string `json:"source"`
+	Package       string `json:"package"`
+	Instance      string `json:"instance"`
+	InstanceID    string `json:"instance_id"`
+	Target        string `json:"target,omitempty"`
+	MCPDefinition string `json:"mcp_definition,omitempty"`
 }
 
-func (k *Key) UnmarshalJSON(data []byte) error {
-	type keyAlias Key
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	hasMCPDefinition := false
-	for name := range fields {
-		if strings.EqualFold(name, "mcp_definition") {
-			hasMCPDefinition = true
-			break
-		}
-	}
-	var decoded struct {
-		keyAlias
-		LegacyProfile string `json:"profile,omitempty"`
-	}
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	*k = Key(decoded.keyAlias)
-	if k.MCPDefinition == "" && !hasMCPDefinition {
-		k.MCPDefinition = decoded.LegacyProfile
-	}
-	return nil
+// InstanceID identifies a Capability Instance independently of its targets.
+func InstanceID(owner, pack, capability, name string) string {
+	h := sha256.Sum256([]byte(strings.Join([]string{owner, pack, capability, name}, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
+func NewInstanceKey(owner, pack, capability, name string) Key {
+	return Key{Source: pack, Package: capability, Instance: name, InstanceID: InstanceID(owner, pack, capability, name)}
+}
+
+func (k Key) Parent() Key {
+	k.Target, k.MCPDefinition = "", ""
+	return k
 }
 
 func (k Key) ID() string {
-	parts := []string{k.Source, k.Package, k.Environment, k.Target}
-	if k.MCP != "" {
-		parts = append(parts, k.MCP)
+	if k.Target == "" && k.MCPDefinition == "" {
+		return k.InstanceID
 	}
-	if k.MCPDefinition != "" {
-		parts = append(parts, k.MCPDefinition)
-	}
-	if k.SharedInstance {
-		parts = append(parts, "shared-instance")
-	}
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	h := sha256.Sum256([]byte(strings.Join([]string{k.InstanceID, k.Target, k.MCPDefinition}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
 
@@ -562,12 +542,12 @@ func (s *Store) loadLedger() (ledger, error) {
 	var l ledger
 	err := readJSON(filepath.Join(s.root, "manager", "installations.json"), &l)
 	if errors.Is(err, os.ErrNotExist) {
-		return ledger{Version: 1}, nil
+		return ledger{Version: 2}, nil
 	}
 	if err != nil {
 		return l, err
 	}
-	if l.Version != 1 {
+	if l.Version != 2 {
 		return l, fmt.Errorf("unsupported installation state version %d", l.Version)
 	}
 	return l, nil
@@ -670,7 +650,7 @@ func (s *Store) Remove(i Installation) error {
 // runtime observation metadata. Duplicate rows for the same key and container
 // ID are collapsed into that authoritative observation.
 func (s *Store) RekeyRuntimeRecord(old, updated Installation) error {
-	if old.Component != "runtime" || old.SourcePath == "" || updated.Component != "runtime" || updated.AgentID != old.AgentID || updated.SourcePath != old.SourcePath || updated.Key.Source == "" || updated.Key.Package == "" || (updated.Key.Target == "" && !updated.Key.SharedInstance) {
+	if old.Component != "runtime" || old.SourcePath == "" || updated.Component != "runtime" || updated.AgentID != old.AgentID || updated.SourcePath != old.SourcePath || updated.Key.Source == "" || updated.Key.Package == "" || updated.Key.InstanceID == "" {
 		return errors.New("rekey requires an exact runtime record and complete observed target")
 	}
 	if s.readonly {

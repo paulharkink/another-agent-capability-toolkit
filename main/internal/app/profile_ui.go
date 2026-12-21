@@ -70,8 +70,12 @@ func (s *Service) UICreateProfile(ctx context.Context, ref config.ProfileRef) er
 	return s.UICreateInstance(ctx, ref)
 }
 func (s *Service) UIConfigurationInstanceRun(ctx context.Context, action string, ref config.InstanceRef, mcpID string) (string, error) {
+	return s.runConfigurationInstance(ctx, action, InstanceRequest{Ref: ref}, mcpID)
+}
+
+func (s *Service) runConfigurationInstance(ctx context.Context, action string, request InstanceRequest, mcpID string) (string, error) {
 	if action == "browser-login" {
-		p, instance, key, err := s.loadInstance(ref)
+		p, instance, key, err := s.loadRequestedInstance(ctx, request)
 		if err != nil {
 			return "", err
 		}
@@ -83,7 +87,7 @@ func (s *Service) UIConfigurationInstanceRun(ctx context.Context, action string,
 			return "", errors.New("this capability does not declare a browser login helper")
 		}
 		if len(definition.BrowserController.When) > 0 {
-			_, _, values, _, err := s.instanceValues(p, instance, key, InstanceRequest{Ref: ref})
+			_, _, values, _, err := s.instanceValues(p, instance, key, request)
 			if err != nil {
 				return "", err
 			}
@@ -101,7 +105,7 @@ func (s *Service) UIConfigurationInstanceRun(ctx context.Context, action string,
 			return starter.StartBrowser(ctx, mcpDefinitionKey(key, p, definition))
 		}
 	}
-	result, err := s.RunInstanceMCP(ctx, action, InstanceRequest{Ref: ref}, mcpID)
+	result, err := s.RunInstanceMCP(ctx, action, request, mcpID)
 	if result.Logs != "" {
 		return result.Logs, err
 	}

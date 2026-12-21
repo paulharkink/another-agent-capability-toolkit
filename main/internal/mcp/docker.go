@@ -48,6 +48,7 @@ type RunSpec struct {
 	// ReplaceRunningID requests a transactional replacement of this exact
 	// locally owned running container during an AACT upgrade.
 	ReplaceRunningID  string                 `json:"-"`
+	RuntimeShared     bool                   `json:"runtime_shared"`
 	SharedTargets     []SharedTarget         `json:"shared_targets,omitempty"`
 	BrowserController *BrowserControllerSpec `json:"browser_controller,omitempty"`
 	BrowserVaultKey   *state.Key             `json:"-"`
@@ -99,6 +100,8 @@ type Instance struct {
 	URL                string    `json:"url"`
 	ConfiguredHostPort int       `json:"configured_host_port,omitempty"`
 	Ownership          string    `json:"ownership"`
+	OwnerID            string    `json:"owner_id,omitempty"`
+	RuntimeShared      bool      `json:"runtime_shared"`
 	LastAction         string    `json:"last_action,omitempty"`
 	LastActionAt       time.Time `json:"last_action_at,omitempty"`
 }
@@ -230,7 +233,6 @@ func (r *Runtime) revokeVaultHandoffByContainer(containerID string) error {
 	}
 	return nil
 }
-func containerName(k state.Key) string { return "aact-" + k.ID()[:24] }
 
 // containerNameForRegistration produces a readable, deterministic Docker name.
 // Non-ASCII letters and digits are encoded as u plus their lowercase codepoint
@@ -353,9 +355,25 @@ func canonicalRunSpec(s RunSpec) RunSpec {
 func labels(k state.Key, s RunSpec) map[string]string {
 	b, _ := json.Marshal(canonicalRunSpec(s))
 	h := sha256.Sum256(b)
-	result := map[string]string{"aact.managed": "1", "aact.key": k.ID(), "aact.source": k.Source, "aact.package": k.Package, "aact.environment": k.Environment, "aact.target": k.Target, "aact.url": specURL(s), "aact.configured_host_port": strconv.Itoa(s.HostPort), "aact.container_port": strconv.Itoa(s.ContainerPort), "aact.spec": hex.EncodeToString(h[:])}
-	if k.SharedInstance {
-		result["aact.shared_instance"] = "1"
+	result := map[string]string{
+		"aact.managed":              "1",
+		"aact.metadata_version":     "2",
+		"aact.source":               k.Source,
+		"aact.package":              k.Package,
+		"aact.instance_id":          k.InstanceID,
+		"aact.instance_name":        k.Instance,
+		"aact.mcp_definition":       k.MCPDefinition,
+		"aact.runtime_shared":       "0",
+		"aact.url":                  specURL(s),
+		"aact.configured_host_port": strconv.Itoa(s.HostPort),
+		"aact.container_port":       strconv.Itoa(s.ContainerPort),
+		"aact.spec":                 hex.EncodeToString(h[:]),
+	}
+	if k.Target != "" {
+		result["aact.target"] = k.Target
+	}
+	if s.RuntimeShared {
+		result["aact.runtime_shared"] = "1"
 	}
 	if s.RegistrationName != "" {
 		result["aact.registration_name"] = s.RegistrationName
@@ -365,12 +383,6 @@ func labels(k state.Key, s RunSpec) map[string]string {
 	}
 	if s.BrowserController != nil {
 		result["aact.browser_auth"] = "1"
-	}
-	if k.MCPDefinition != "" {
-		result["aact.mcp_definition"] = k.MCPDefinition
-	}
-	if k.MCP != "" {
-		result["aact.mcp"] = k.MCP
 	}
 	return result
 }
@@ -502,23 +514,19 @@ func isExpectedDockerNotFound(exitErr error, diagnostics []byte) bool {
 	}
 	return matched > 0
 }
-func ownership(d dockerInfo, k state.Key, localID string, rows []state.Installation) string {
-	l := d.Config.Labels
-	if l["aact.managed"] != "1" || l["aact.key"] != k.ID() || l["aact.source"] != k.Source {
+func runtimeOwnership(ownerID, localID string) string {
+	if ownerID == localID {
+		return "local"
+	}
+	return "other-aact"
+}
+
+func ownership(d dockerInfo, k state.Key, localID string) string {
+	i, valid := instance(d)
+	if !valid || i.Key != k {
 		return "unknown"
 	}
-	if owner := l["aact.owner"]; owner != "" {
-		if owner == localID {
-			return "local"
-		}
-		return "other-aact"
-	}
-	for _, row := range rows {
-		if row.Component == "runtime" && row.Key == k && row.SourcePath != "" && row.SourcePath == d.ID {
-			return "local"
-		}
-	}
-	return "unknown"
+	return runtimeOwnership(i.OwnerID, localID)
 }
 func runtimeRecord(rows []state.Installation, k state.Key, id string) (state.Installation, bool) {
 	for _, row := range rows {
@@ -570,6 +578,16 @@ func vaultHandoffHostGatewayArgs(goos string) []string {
 }
 
 func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instance, startErr error) {
+	if r.Store == nil {
+		return Instance{}, errors.New("MCP runtime requires AACT runtime state")
+	}
+	installationID, err := r.Store.InstallationID()
+	if err != nil {
+		return Instance{}, err
+	}
+	if !validRuntimeKey(k, installationID) {
+		return Instance{}, errors.New("MCP runtime requires a locally owned instance identity and MCP definition")
+	}
 	if s.BrowserController != nil {
 		if strings.TrimSpace(s.BrowserController.ProfileVolume) == "" {
 			return Instance{}, errors.New("browser controller profile volume is required")
@@ -579,9 +597,6 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		}
 		if err := browsercontroller.ValidateStartupURLAgainstAccessConfig(s.BrowserController.StartupURL, s.BrowserController.AccessConfigJSON); err != nil {
 			return Instance{}, errors.New("browser controller startup URL is invalid or blocked by browser access policy")
-		}
-		if r.Store == nil {
-			return Instance{}, errors.New("browser controller requires AACT runtime state")
 		}
 		browserKey := k
 		if s.BrowserVaultKey != nil {
@@ -706,7 +721,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	}
 	registrationName := s.RegistrationName
 	if strings.TrimSpace(registrationName) == "" {
-		registrationName = strings.Join([]string{k.Package, k.Environment, k.Target, k.MCPDefinition, k.MCP}, " ")
+		registrationName = strings.Join([]string{k.Package, k.Instance, k.Target, k.MCPDefinition}, " ")
 	}
 	s.RegistrationName = registrationName
 	name, err := containerNameForRegistration(registrationName)
@@ -719,32 +734,41 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		return Instance{}, e
 	}
 	expected["aact.attempt"] = hex.EncodeToString(attempt[:])
-	installationID, e := r.Store.InstallationID()
-	if e != nil {
-		return Instance{}, e
-	}
 	expected["aact.owner"] = installationID
 	rows, e := r.Store.Installations()
 	if e != nil {
 		return Instance{}, e
 	}
 	var previous *dockerInfo
+	var previousInstance Instance
+	var previousNamespace string
+	var replaceReference *state.RuntimeReference
 	replacingRegistrationName := false
-	legacyNameLookup := false
-	old, inspectErr := r.inspect(ctx, name)
-	if inspectErr != nil && isDockerNotFound(inspectErr) && containerName(k) != name {
-		// Saved installations may still own a key-derived container name.
-		old, inspectErr = r.inspect(ctx, containerName(k))
-		legacyNameLookup = inspectErr == nil
-	}
-	hasRecordedRuntime := false
-	for _, row := range rows {
-		if row.Key == k && row.AgentID == "docker" && row.Component == "runtime" && row.SourcePath != "" && row.Destination != containerName(k) {
-			hasRecordedRuntime = true
-			break
+	forceUpgrade := s.ReplaceRunningID != ""
+	if forceUpgrade {
+		refs, err := r.Store.RuntimeReferences()
+		if err != nil {
+			return Instance{}, err
+		}
+		for i := range refs {
+			ref := &refs[i]
+			if ref.ContainerID != s.ReplaceRunningID {
+				continue
+			}
+			if replaceReference != nil || ref.Key != k || ref.OwnerID != installationID {
+				return Instance{}, errors.New("captured migrated runtime reference does not identify this local MCP")
+			}
+			replaceReference = ref
 		}
 	}
-	if inspectErr != nil && isDockerNotFound(inspectErr) && hasRecordedRuntime {
+	old, inspectErr := r.inspect(ctx, name)
+	if inspectErr != nil && isDockerNotFound(inspectErr) && replaceReference != nil {
+		// Only the already-converted and captured migration reference can
+		// authorize replacing a container with pre-migration labels.
+		old, inspectErr = r.inspect(ctx, replaceReference.ContainerID)
+		replacingRegistrationName = inspectErr == nil
+	}
+	if inspectErr != nil && isDockerNotFound(inspectErr) {
 		// A registration rename changes the desired Docker name, but Docker's
 		// immutable key/owner labels and container ID still identify our current
 		// runtime. Resolve that current observation before attempting another bind.
@@ -766,7 +790,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 			if candidateErr != nil {
 				return Instance{}, candidateErr
 			}
-			if ownership(candidate, k, installationID, rows) != "local" {
+			if ownership(candidate, k, installationID) != "local" {
 				return Instance{}, errors.New("container name collision: the current MCP runtime belongs to another installation or has unknown ownership")
 			}
 			registeredName := candidate.Config.Labels["aact.registration_name"]
@@ -781,40 +805,32 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 			replacingRegistrationName = true
 		}
 	}
-	forceUpgrade := s.ReplaceRunningID != ""
 	if forceUpgrade && (inspectErr != nil || old.ID != s.ReplaceRunningID || !old.State.Running) {
 		return Instance{}, errors.New("the MCP captured before upgrade is no longer the same running container")
 	}
 	if inspectErr == nil {
-		if ownership(old, k, installationID, rows) != "local" {
+		var valid bool
+		previousInstance, valid = instance(old)
+		if valid && previousInstance.Key == k && previousInstance.OwnerID == installationID {
+			previousInstance.Ownership = "local"
+			previousNamespace = old.Config.Labels["aact.vault_namespace"]
+		} else if replaceReference != nil {
+			previousInstance, valid = referenceInstance(old, *replaceReference, installationID)
+			if !valid || previousInstance.Ownership != "local" {
+				return Instance{}, errors.New("captured migrated runtime no longer matches its local container reference")
+			}
+			previousNamespace = replaceReference.VaultNamespace
+		} else {
 			return Instance{}, errors.New("container name collision: the readable name belongs to another installation, key, or an unknown owner")
 		}
-		if legacyNameLookup {
-			if _, recorded := runtimeRecord(rows, k, old.ID); !recorded && old.State.Running {
-				return Instance{}, errors.New("container name collision: legacy runtime has no matching locally recorded container ID")
-			}
-			actualName := strings.TrimPrefix(old.Name, "/")
-			registeredName := old.Config.Labels["aact.registration_name"]
-			if actualName == name {
-				return Instance{}, errors.New("container name collision: legacy runtime unexpectedly occupies the desired readable name")
-			}
-			if registeredName != "" && registeredName != s.RegistrationName {
-				registeredDockerName, nameErr := containerNameForRegistration(registeredName)
-				if nameErr == nil && registeredDockerName == name {
-					return Instance{}, errors.New("container name collision: different MCP registration names normalize to the same Docker name")
-				}
-			}
-			replacingRegistrationName = true
-		}
-		if existingName := old.Config.Labels["aact.registration_name"]; !replacingRegistrationName && existingName != "" && existingName != s.RegistrationName {
+		if existingName := previousInstance.RegistrationName; !replacingRegistrationName && existingName != "" && existingName != s.RegistrationName {
 			return Instance{}, errors.New("container name collision: different MCP registration names normalize to the same Docker name")
 		}
 		if old.State.Running && !replacingRegistrationName && !forceUpgrade {
 			if old.Config.Labels["aact.spec"] != expected["aact.spec"] {
 				return Instance{}, ErrRunningWithDifferentSettings
 			}
-			out := instance(old)
-			out.Ownership = "local"
+			out := previousInstance
 			if !s.DeferProtocolHealth && !s.SkipProtocolHealthForExisting {
 				if e := r.checkHealth(ctx, out.URL, s.Transport); e != nil {
 					return out, fmt.Errorf("existing MCP health check failed: %w", e)
@@ -927,7 +943,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		defer cancel()
 		var cleanupErr error
 		if createdID == "" {
-			if candidate, err := r.inspect(cleanupCtx, name); err == nil && ownership(candidate, k, installationID, rows) == "local" && candidate.Config.Labels["aact.spec"] == expected["aact.spec"] && candidate.Config.Labels["aact.attempt"] == expected["aact.attempt"] && (previous == nil || candidate.ID != previous.ID) {
+			if candidate, err := r.inspect(cleanupCtx, name); err == nil && ownership(candidate, k, installationID) == "local" && candidate.Config.Labels["aact.spec"] == expected["aact.spec"] && candidate.Config.Labels["aact.attempt"] == expected["aact.attempt"] && (previous == nil || candidate.ID != previous.ID) {
 				createdID = candidate.ID
 			}
 		}
@@ -940,7 +956,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		}
 		if stoppedForUpgrade && previous != nil {
 			if renamed {
-				if _, e := r.run(cleanupCtx, []string{"rename", previous.ID, name}); e != nil {
+				if _, e := r.run(cleanupCtx, []string{"rename", previous.ID, previousInstance.Name}); e != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restore old container name: %w", e))
 				} else {
 					renamed = false
@@ -949,9 +965,9 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 			if !renamed {
 				if _, e := r.run(cleanupCtx, []string{"start", previous.ID}); e != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restart previous container: %w", e))
-				} else if e := r.restoreUpgradeHandoff(cleanupCtx, k, s, *previous, name); e != nil {
+				} else if e := r.restoreUpgradeHandoff(cleanupCtx, k, s, *previous, previousInstance.Name, previousNamespace); e != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restore previous container credentials: %w", e))
-				} else if e := r.checkHealth(cleanupCtx, instance(*previous).URL, s.Transport); e != nil {
+				} else if e := r.checkHealth(cleanupCtx, previousInstance.URL, s.Transport); e != nil {
 					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("check restored container: %w", e))
 				}
 			}
@@ -986,7 +1002,7 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		// docker run can leave its container behind when binding fails. Remove
 		// only the exact labeled attempt before retrying under the same name.
 		candidate, inspectErr := r.inspect(ctx, name)
-		if inspectErr == nil && candidate.Config.Labels["aact.attempt"] == expected["aact.attempt"] && candidate.Config.Labels["aact.spec"] == expected["aact.spec"] && ownership(candidate, k, installationID, rows) == "local" {
+		if inspectErr == nil && candidate.Config.Labels["aact.attempt"] == expected["aact.attempt"] && candidate.Config.Labels["aact.spec"] == expected["aact.spec"] && ownership(candidate, k, installationID) == "local" {
 			if _, cleanupErr := r.run(ctx, []string{"rm", "--force", candidate.ID}); cleanupErr == nil {
 				fallback := append([]string(nil), a...)
 				publishArg := net.JoinHostPort(s.BindIP, strconv.Itoa(s.HostPort)) + ":" + strconv.Itoa(s.ContainerPort)
@@ -1043,7 +1059,11 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 	if inspectErr != nil {
 		return Instance{}, fmt.Errorf("inspect started MCP for its actual endpoint: %w", inspectErr)
 	}
-	out = instance(observed)
+	var valid bool
+	out, valid = instance(observed)
+	if !valid || out.Key != k || out.OwnerID != installationID || out.RuntimeShared != s.RuntimeShared {
+		return Instance{}, errors.New("started MCP reports invalid instance metadata")
+	}
 	out.Ownership = "local"
 	if dynamicHostPort {
 		actualURL, parseErr := url.Parse(out.URL)
@@ -1074,7 +1094,6 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 		if _, e = r.run(cleanupCtx, []string{"rm", previous.ID}); e != nil {
 			return out, fmt.Errorf("MCP started but prior stopped container cleanup failed: %w", e)
 		}
-		previousNamespace := previous.Config.Labels["aact.vault_namespace"]
 		if previousNamespace == "" {
 			previousNamespace = k.ID()
 		}
@@ -1094,6 +1113,11 @@ func (r *Runtime) Start(ctx context.Context, k state.Key, s RunSpec) (out Instan
 				if e = r.Store.Remove(row); e != nil {
 					return out, fmt.Errorf("MCP started but prior runtime history cleanup failed: %w", e)
 				}
+			}
+		}
+		if replaceReference != nil {
+			if e = r.Store.RemoveRuntimeReference(previous.ID); e != nil {
+				return out, fmt.Errorf("MCP replaced successfully but migrated reference cleanup failed: %w", e)
 			}
 		}
 	}
@@ -1139,30 +1163,76 @@ func (e redactingExecutor) Run(ctx context.Context, a []string, cwd string, in [
 	}
 	return out, err
 }
-func instance(d dockerInfo) Instance {
-	l := d.Config.Labels
+
+// withDockerObservation fills in the live container status and published port
+// for an already resolved identity. The identity can have been taken from the
+// current labels or from an exact, previously migrated runtime reference.
+func withDockerObservation(d dockerInfo, i Instance) Instance {
+	i.ID = d.ID
+	i.Name = strings.TrimPrefix(d.Name, "/")
 	s := d.State.Status
-	mcpDefinition := l["aact.mcp_definition"]
-	if mcpDefinition == "" {
-		// Containers created before the key discriminator rename used this label.
-		mcpDefinition = l["aact.profile"]
-	}
 	if s == "" && d.State.Running {
 		s = "running"
 	}
-	endpoint := l["aact.url"]
-	if containerPort := l["aact.container_port"]; containerPort != "" {
+	i.Status = s
+	if containerPort := d.Config.Labels["aact.container_port"]; containerPort != "" {
 		if bindings := d.NetworkSettings.Ports[containerPort+"/tcp"]; len(bindings) > 0 {
 			if port, err := strconv.Atoi(bindings[0].HostPort); err == nil && port > 0 {
-				if parsed, err := url.Parse(endpoint); err == nil && parsed.Hostname() != "" {
+				if parsed, err := url.Parse(i.URL); err == nil && parsed.Hostname() != "" {
 					parsed.Host = net.JoinHostPort(parsed.Hostname(), strconv.Itoa(port))
-					endpoint = parsed.String()
+					i.URL = parsed.String()
 				}
 			}
 		}
 	}
+	return i
+}
+
+func validRuntimeKey(k state.Key, ownerID string) bool {
+	ownerBytes, err := hex.DecodeString(ownerID)
+	return err == nil && len(ownerBytes) == 16 && k.Source != "" && k.Package != "" && k.Instance != "" &&
+		k.MCPDefinition != "" && k.InstanceID == state.InstanceID(ownerID, k.Source, k.Package, k.Instance)
+}
+
+func instance(d dockerInfo) (Instance, bool) {
+	l := d.Config.Labels
+	if l["aact.managed"] != "1" || l["aact.metadata_version"] != "2" ||
+		(l["aact.runtime_shared"] != "0" && l["aact.runtime_shared"] != "1") {
+		return Instance{}, false
+	}
+	ownerID := l["aact.owner"]
+	key := state.Key{
+		Source: l["aact.source"], Package: l["aact.package"],
+		Instance: l["aact.instance_name"], InstanceID: l["aact.instance_id"],
+		Target: l["aact.target"], MCPDefinition: l["aact.mcp_definition"],
+	}
+	if !validRuntimeKey(key, ownerID) {
+		return Instance{}, false
+	}
 	configuredPort, _ := strconv.Atoi(l["aact.configured_host_port"])
-	return Instance{Key: state.Key{Source: l["aact.source"], Package: l["aact.package"], Environment: l["aact.environment"], Target: l["aact.target"], MCP: l["aact.mcp"], MCPDefinition: mcpDefinition, SharedInstance: l["aact.shared_instance"] == "1"}, ID: d.ID, Name: strings.TrimPrefix(d.Name, "/"), RegistrationName: l["aact.registration_name"], Status: s, URL: endpoint, ConfiguredHostPort: configuredPort}
+	return withDockerObservation(d, Instance{
+		Key: key, OwnerID: ownerID, RuntimeShared: l["aact.runtime_shared"] == "1",
+		RegistrationName: l["aact.registration_name"], URL: l["aact.url"], ConfiguredHostPort: configuredPort,
+	}), true
+}
+
+// referenceInstance observes an exact container whose old identity was already
+// converted by the migration. It never interprets the previous identity labels.
+func referenceInstance(d dockerInfo, ref state.RuntimeReference, localID string) (Instance, bool) {
+	l := d.Config.Labels
+	if d.ID == "" || d.ID != ref.ContainerID || l["aact.managed"] != "1" || l["aact.metadata_version"] != "" ||
+		!validRuntimeKey(ref.Key, ref.OwnerID) {
+		return Instance{}, false
+	}
+	owner := l["aact.owner"]
+	if owner != ref.OwnerID && !(owner == "" && ref.OwnerID == localID) {
+		return Instance{}, false
+	}
+	return withDockerObservation(d, Instance{
+		Key: ref.Key, OwnerID: ref.OwnerID, Ownership: runtimeOwnership(ref.OwnerID, localID),
+		RegistrationName: ref.RegistrationName, URL: ref.URL, ConfiguredHostPort: ref.ConfiguredHostPort,
+		RuntimeShared: ref.RuntimeShared,
+	}), true
 }
 func (r *Runtime) observedContainer(ctx context.Context, k state.Key) (Instance, error) {
 	instances, err := r.List(ctx)
@@ -1283,47 +1353,9 @@ func (r *Runtime) Stop(ctx context.Context, k state.Key) error {
 		if stale == nil {
 			return err
 		}
-		if revokeErr := r.revokeVaultHandoffByContainer(stale.SourcePath); revokeErr != nil {
-			return fmt.Errorf("stale runtime vault token revocation failed: %w", revokeErr)
-		}
-		if removeErr := r.Store.Remove(*stale); removeErr != nil {
-			return fmt.Errorf("stale runtime record could not be cleared: %w", removeErr)
-		}
-		return nil
+		return r.StopExact(ctx, k, stale.SourcePath)
 	}
-	namespace := k.ID()
-	browserEnabled := false
-	if info, inspectErr := r.inspect(ctx, observed.ID); inspectErr == nil {
-		if info.Config.Labels["aact.vault_namespace"] != "" {
-			namespace = info.Config.Labels["aact.vault_namespace"]
-		}
-		browserEnabled = info.Config.Labels["aact.browser_auth"] == "1"
-	}
-	_, e := r.run(ctx, []string{"rm", "--force", observed.ID})
-	if e != nil {
-		return e
-	}
-	if err := r.revokeVaultHandoff(observed.ID, namespace); err != nil {
-		return fmt.Errorf("runtime %s was removed but token revocation failed: %w", observed.ID, err)
-	}
-	if browserEnabled {
-		if err := r.unregisterBrowserWithDaemon(observed.ID); err != nil {
-			return fmt.Errorf("runtime was removed but browser cleanup failed: %w", err)
-		}
-	}
-	rows, err := r.Store.Installations()
-	if err != nil {
-		return fmt.Errorf("runtime %s was removed but its ledger could not be read: %w", observed.ID, err)
-	}
-	for _, row := range rows {
-		if row.Key != k || row.AgentID != "docker" || row.Component != "runtime" || row.SourcePath != observed.ID {
-			continue
-		}
-		if err := r.Store.Remove(row); err != nil {
-			return fmt.Errorf("runtime %s was removed but its ledger record could not be cleared: %w", observed.ID, err)
-		}
-	}
-	return nil
+	return r.StopExact(ctx, k, observed.ID)
 }
 
 // StopExact removes one container only after verifying its exact state key,
@@ -1343,6 +1375,27 @@ func (r *Runtime) StopExact(ctx context.Context, k state.Key, id string) error {
 	if recorded && record.AgentID != "docker" {
 		return errors.New("exact runtime ID has a non-Docker ledger record")
 	}
+	installationID, err := r.Store.InstallationID()
+	if err != nil {
+		return err
+	}
+	if !validRuntimeKey(k, installationID) {
+		return errors.New("refusing to delete a runtime outside this installation's instance identity")
+	}
+	refs, err := r.Store.RuntimeReferences()
+	if err != nil {
+		return err
+	}
+	var ref *state.RuntimeReference
+	for i := range refs {
+		if refs[i].ContainerID != id {
+			continue
+		}
+		if ref != nil || refs[i].Key != k || refs[i].OwnerID != installationID {
+			return errors.New("migrated runtime reference does not identify this local MCP")
+		}
+		ref = &refs[i]
+	}
 	info, err := r.inspect(ctx, id)
 	if err != nil {
 		if isDockerNotFound(err) {
@@ -1350,27 +1403,34 @@ func (r *Runtime) StopExact(ctx context.Context, k state.Key, id string) error {
 				return fmt.Errorf("missing container %s token revocation failed: %w", id, err)
 			}
 			if recorded {
-				return r.Store.Remove(record)
+				if err := r.Store.Remove(record); err != nil {
+					return err
+				}
+			}
+			if ref != nil {
+				return r.Store.RemoveRuntimeReference(id)
 			}
 			return nil
 		}
 		return err
 	}
-	observed := instance(info)
-	if observed.ID != id || observed.Key != k {
-		return errors.New("exact runtime ID does not match the requested MCP key")
+	if info.ID != id {
+		return errors.New("exact runtime ID does not match the requested MCP")
 	}
-	installationID, err := r.Store.InstallationID()
-	if err != nil {
-		return err
-	}
-	if owner := ownership(info, k, installationID, rows); owner != "local" {
-		return fmt.Errorf("refusing to delete runtime %s: ownership is %s", id, owner)
+	namespace := info.Config.Labels["aact.vault_namespace"]
+	if owner := ownership(info, k, installationID); owner != "local" {
+		if ref == nil {
+			return fmt.Errorf("refusing to delete runtime %s: ownership is %s", id, owner)
+		}
+		observed, valid := referenceInstance(info, *ref, installationID)
+		if !valid || observed.Ownership != "local" {
+			return fmt.Errorf("refusing to delete runtime %s: migrated reference no longer matches", id)
+		}
+		namespace = ref.VaultNamespace
 	}
 	if _, err := r.run(ctx, []string{"rm", "--force", id}); err != nil {
 		return err
 	}
-	namespace := info.Config.Labels["aact.vault_namespace"]
 	if namespace == "" {
 		namespace = k.ID()
 	}
@@ -1382,9 +1442,17 @@ func (r *Runtime) StopExact(ctx context.Context, k state.Key, id string) error {
 			return fmt.Errorf("container was removed but browser cleanup failed: %w", err)
 		}
 	}
-	if recorded {
-		if err := r.Store.Remove(record); err != nil {
+	for _, row := range rows {
+		if row.Key != k || row.AgentID != "docker" || row.Component != "runtime" || row.SourcePath != id {
+			continue
+		}
+		if err := r.Store.Remove(row); err != nil {
 			return fmt.Errorf("container %s was removed but its exact ledger record remains: %w", id, err)
+		}
+	}
+	if ref != nil {
+		if err := r.Store.RemoveRuntimeReference(id); err != nil {
+			return fmt.Errorf("container %s was removed but its migrated reference remains: %w", id, err)
 		}
 	}
 	return nil
@@ -1398,38 +1466,70 @@ func (r *Runtime) List(ctx context.Context) ([]Instance, error) {
 	if e != nil {
 		return nil, e
 	}
+	refs, e := r.Store.RuntimeReferences()
+	if e != nil {
+		return nil, e
+	}
+	refsByID := make(map[string]state.RuntimeReference, len(refs))
+	for _, ref := range refs {
+		if _, exists := refsByID[ref.ContainerID]; exists {
+			return nil, errors.New("multiple migrated runtime references identify the same container")
+		}
+		refsByID[ref.ContainerID] = ref
+	}
 	b, e := r.run(ctx, []string{"ps", "--all", "--filter", "label=aact.managed=1", "--format", "{{.ID}}"})
 	if e != nil {
 		return nil, e
 	}
 	ids := strings.Fields(string(b))
 	out := []Instance{}
+	migrated := []Instance{}
+	current := map[state.Key]bool{}
+	present := map[string]bool{}
 	for _, id := range ids {
 		d, e := r.inspect(ctx, id)
+		if isDockerNotFound(e) {
+			// A container can be removed between the inventory and inspection.
+			// Continue observing the remaining containers.
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
 		if d.Config.Labels["aact.managed"] != "1" {
 			continue
 		}
-		i := instance(d)
-		if d.Config.Labels["aact.key"] != i.Key.ID() {
+		i, valid := instance(d)
+		if valid {
+			i.Ownership = runtimeOwnership(i.OwnerID, installationID)
+			current[i.Key] = true
+		} else if ref, exists := refsByID[d.ID]; exists {
+			i, valid = referenceInstance(d, ref, installationID)
+			if !valid {
+				continue
+			}
+		} else {
 			continue
 		}
-		i.Ownership = ownership(d, i.Key, installationID, rows)
 		if row, ok := runtimeRecord(rows, i.Key, i.ID); ok {
 			i.LastAction = row.LastAction
 			i.LastActionAt = row.LastActionAt
 		}
-		out = append(out, i)
-	}
-	present := map[string]bool{}
-	for _, i := range out {
 		present[i.ID] = true
+		if d.Config.Labels["aact.metadata_version"] == "2" {
+			out = append(out, i)
+		} else {
+			migrated = append(migrated, i)
+		}
+	}
+	for _, i := range migrated {
+		if !current[i.Key] {
+			out = append(out, i)
+		}
 	}
 	for _, row := range rows {
 		if row.Component == "runtime" && !present[row.SourcePath] {
-			out = append(out, Instance{Key: row.Key, ID: row.SourcePath, Name: row.Destination, Status: "missing", URL: row.URL, Ownership: "local", LastAction: row.LastAction, LastActionAt: row.LastActionAt})
+			out = append(out, Instance{Key: row.Key, ID: row.SourcePath, Name: row.Destination, Status: "missing", URL: row.URL, Ownership: "local", OwnerID: installationID, LastAction: row.LastAction, LastActionAt: row.LastActionAt})
 		}
 	}
 	type registration struct {

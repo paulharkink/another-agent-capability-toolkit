@@ -1,5 +1,22 @@
 # Upgrading AACT
 
+## Migrating Capability Instance identities
+
+When upgrading from 0.9.3, the new release migrates saved instance identities
+automatically. It retains configured targets, inputs, resolved Vault references
+and existing agent registrations. Existing instances have runtime sharing
+enabled to preserve their previous accessibility. Use the instance settings to
+disable sharing for a gateway such as Polyrepo whose local configuration must
+remain specific to its owning AACT installation.
+
+Windows and WSL installations using the same Docker engine can upgrade
+individually. AACT records the exact existing containers during migration and
+continues to recognize their owners until each owner replaces its own
+containers. Migration creates a recovery journal before modifying the state;
+if interrupted, the next invocation resumes it. A migration failure leaves
+the error visible and requires resolving the reported conflict before using the
+new state format.
+
 ## Migrating Vault-backed inputs
 
 AACT stores configured inputs in native KeePass entries. For the upgrade that

@@ -79,9 +79,19 @@ func withoutTargetInstanceInputs(p catalog.Package, raw map[string]any) map[stri
 }
 
 func sharedInputKey(key state.Key) state.Key {
-	key.Environment, key.Target, key.MCP, key.MCPDefinition = "", "", "", ""
-	key.SharedInstance = true
-	return key
+	return key.Parent()
+}
+
+func (s *Service) recordInstanceSelection(key state.Key, local bool, items, destinations []string, useDefaults bool) error {
+	if key.Target != "" && local {
+		if err := s.Store.RecordInstance(state.InstanceRecord{Key: key, Name: key.Target, Local: true}); err != nil {
+			return err
+		}
+	}
+	return s.Store.RecordInstance(state.InstanceRecord{
+		Key: key.Parent(), Name: key.Instance, Local: local,
+		Selection: &state.InstanceSelection{ItemIDs: items, DestinationIDs: destinations, DefaultSelection: useDefaults},
+	})
 }
 
 func (s *Service) instanceAnswers(p catalog.Package, key state.Key, targetAnswers map[string]any) (map[string]any, error) {
@@ -109,7 +119,7 @@ func (s *Service) instanceSecrets(p catalog.Package, key state.Key, targetSecret
 		// input shown in the form is a source file path.
 		delete(targetSecrets, vault.ClusterInspectorCredentialField)
 	}
-	if p.InstanceMapping() != "shared" || key.SharedInstance {
+	if p.InstanceMapping() != "shared" || key.Target == "" {
 		return targetSecrets, nil
 	}
 	instanceKey := sharedInputKey(key)
@@ -137,7 +147,7 @@ func (s *Service) instanceSecrets(p catalog.Package, key state.Key, targetSecret
 }
 
 func (s *Service) saveScopedSecrets(p catalog.Package, key state.Key, values map[string]any, resets []string) error {
-	if p.InstanceMapping() != "shared" || key.SharedInstance {
+	if p.InstanceMapping() != "shared" || key.Target == "" {
 		return s.Store.SaveSecretInputs(key, values, resets)
 	}
 	instanceNames := map[string]bool{}
@@ -196,7 +206,7 @@ func (s *Service) saveScopedSecrets(p catalog.Package, key state.Key, values map
 }
 
 func (s *Service) saveScopedAnswers(p catalog.Package, key state.Key, values map[string]any, groups map[string]string) error {
-	if p.InstanceMapping() != "shared" || key.SharedInstance {
+	if p.InstanceMapping() != "shared" || key.Target == "" {
 		return s.Store.SaveAnswersWithActiveInputGroups(key, values, groups)
 	}
 	instanceValues := map[string]any{}

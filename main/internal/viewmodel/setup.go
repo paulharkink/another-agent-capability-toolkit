@@ -46,6 +46,8 @@ type SetupDestination struct {
 
 type SetupPreview struct {
 	SharedApprovalFields                       map[string]string
+	RuntimeSharingField                        string
+	RuntimeShared                              bool
 	ItemFieldName                              string
 	PluginDefinitions                          []catalog.Plugin
 	InstancePath, InstanceTOML, InstanceOrigin string
@@ -78,6 +80,7 @@ type SetupInstallRequest struct {
 	ItemIDs          []string
 	DefaultSelection bool
 	SetupRequest
+	RuntimeShared     *bool
 	Inputs            map[string]any
 	Generated         map[string]any
 	GeneratedSkill    string

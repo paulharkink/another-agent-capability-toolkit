@@ -62,9 +62,10 @@ type CapabilityInstanceSnapshot struct {
 	ObservedAt time.Time
 }
 type ManagedCapabilityInstance struct {
-	Key     state.Key
-	Name    string
-	Targets []CapabilityInstance
+	Key                  state.Key
+	Name                 string
+	TargetsShareInstance bool
+	Targets              []CapabilityInstance
 }
 type CapabilityInstance struct {
 	Ref                               config.InstanceRef

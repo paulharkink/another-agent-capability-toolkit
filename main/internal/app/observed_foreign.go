@@ -15,20 +15,19 @@ import (
 // observedForeignInstall selects the active Pack declaration's exact children
 // from a fresh Docker observation. It deliberately does not consult local
 // instance files, answer files, or private authentication state.
-func (s *Service) observedForeignInstall(ctx context.Context, p catalog.Package, target, environment string) (state.Key, map[string]mcp.Instance, bool, error) {
+func (s *Service) observedForeignInstall(ctx context.Context, p catalog.Package, targetOrInstanceName, instanceID string) (state.Key, map[string]mcp.Instance, bool, error) {
 	if !p.HasMCP() {
 		return state.Key{}, nil, false, nil
 	}
-	parent, children, found, err := s.observedForeignParent(ctx, s.Source.ID, p.ID, target, environment)
+	parent, children, found, err := s.observedForeignParent(ctx, s.Source.ID, p.ID, targetOrInstanceName, instanceID)
 	if err != nil || !found {
 		return parent, nil, found, err
 	}
 	runtimes := make(map[string]mcp.Instance, len(p.MCPDefinitions()))
 	for _, definition := range p.MCPDefinitions() {
-		childKey := mcpDefinitionKey(parent, p, definition)
 		var match *mcp.Instance
 		for i := range children {
-			if children[i].Key != childKey {
+			if children[i].Key.MCPDefinition != definition.Name {
 				continue
 			}
 			if match != nil {
@@ -55,26 +54,40 @@ func (s *Service) observedForeignInstall(ctx context.Context, p catalog.Package,
 
 // observedForeignParent resolves a running foreign parent solely from current
 // Docker observations. It never consults another installation's Store files.
-func (s *Service) observedForeignParent(ctx context.Context, sourceID, packageID, target, environment string) (state.Key, []mcp.Instance, bool, error) {
-	if sourceID == "" || packageID == "" || target == "" {
+func (s *Service) observedForeignParent(ctx context.Context, sourceID, packageID, targetOrInstanceName, instanceID string) (state.Key, []mcp.Instance, bool, error) {
+	if sourceID == "" || packageID == "" || (targetOrInstanceName == "" && instanceID == "") {
 		return state.Key{}, nil, false, nil
 	}
 	observed, err := s.Options.Runtime.List(ctx)
 	if err != nil {
 		return state.Key{}, nil, false, err
 	}
-	parents := map[state.Key][]mcp.Instance{}
-	for _, runtime := range observed {
-		if runtime.Status != "running" || runtime.Ownership != "other-aact" || runtime.Key.Source != sourceID || runtime.Key.Package != packageID || runtime.Key.Target != target {
-			continue
+	if instanceID == "" {
+		for _, runtime := range observed {
+			if runtime.Ownership == "local" && runtime.Key.Source == sourceID && runtime.Key.Package == packageID &&
+				(runtime.Key.Instance == targetOrInstanceName || runtime.Key.Target == targetOrInstanceName) {
+				return state.Key{}, nil, false, nil
+			}
 		}
-		if environment != "" && runtime.Key.Environment != environment {
-			continue
+	}
+	parents := observedForeignRuntimeParents(sourceID, packageID, observed, true)
+	for parent, children := range parents {
+		if instanceID != "" {
+			if parent.InstanceID != instanceID {
+				delete(parents, parent)
+			}
+		} else if targetOrInstanceName != parent.Instance {
+			matchesTarget := false
+			for _, child := range children {
+				if child.Key.Target == targetOrInstanceName {
+					matchesTarget = true
+					break
+				}
+			}
+			if !matchesTarget {
+				delete(parents, parent)
+			}
 		}
-		parent := runtime.Key
-		parent.MCP = ""
-		parent.MCPDefinition = ""
-		parents[parent] = append(parents[parent], runtime)
 	}
 	if len(parents) == 0 {
 		return state.Key{}, nil, false, nil
@@ -85,17 +98,11 @@ func (s *Service) observedForeignParent(ctx context.Context, sourceID, packageID
 	for key, runtimes := range parents {
 		return key, runtimes, true, nil
 	}
-	return state.Key{}, nil, false, fmt.Errorf("cannot resolve observed instance %s/%s/%s", sourceID, packageID, target)
+	return state.Key{}, nil, false, fmt.Errorf("cannot resolve observed instance %s/%s/%s", sourceID, packageID, targetOrInstanceName)
 }
 
 func foreignRuntimeChildName(runtime mcp.Instance) string {
-	if runtime.Key.MCPDefinition != "" {
-		return runtime.Key.MCPDefinition
-	}
-	if runtime.Key.MCP != "" {
-		return runtime.Key.MCP
-	}
-	return strings.TrimSpace(runtime.RegistrationName)
+	return runtime.Key.MCPDefinition
 }
 
 func (s *Service) observedForeignSetupPreview(ctx context.Context, p catalog.Package, parent state.Key) (viewmodel.SetupPreview, error) {
@@ -112,8 +119,15 @@ func (s *Service) observedForeignSetupPreview(ctx context.Context, p catalog.Pac
 	for _, item := range items {
 		preview.SelectedItemIDs = append(preview.SelectedItemIDs, item.ID)
 	}
-	for _, definition := range p.MCPDefinitions() {
-		preview.MCPDefinitionKeys[definition.Name] = mcpDefinitionKey(parent, p, definition)
+	_, children, found, err := s.observedForeignInstall(ctx, p, parent.Instance, parent.InstanceID)
+	if err != nil {
+		return preview, err
+	}
+	if !found {
+		return preview, errors.New("shared Capability Instance is no longer available")
+	}
+	for name, child := range children {
+		preview.MCPDefinitionKeys[name] = child.Key
 	}
 	rows, err := s.Store.Installations()
 	if err != nil {
@@ -149,7 +163,7 @@ func (s *Service) observedForeignSetupPreview(ctx context.Context, p catalog.Pac
 			}
 		}
 		for _, row := range rows {
-			if row.Key.Source == parent.Source && row.Key.Package == parent.Package && row.Key.Environment == parent.Environment && row.Key.Target == parent.Target && row.AgentID == adapter.ID() && row.Component != "runtime" {
+			if sameCapabilityKey(row.Key, parent) && row.AgentID == adapter.ID() && row.Component != "runtime" {
 				destination.Selected = true
 				break
 			}

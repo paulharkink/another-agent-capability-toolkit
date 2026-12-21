@@ -97,7 +97,12 @@ func TestDockerMCP(t *testing.T) {
 		t.Fatal(e)
 	}
 	r := mcp.NewDockerRuntime(s)
-	k := state.Key{Source: fmt.Sprintf("integration-%d", time.Now().UnixNano()), Package: "fixture", Environment: "synthetic", Target: "unit"}
+	owner, e := s.InstallationID()
+	if e != nil {
+		t.Fatal(e)
+	}
+	k := state.NewInstanceKey(owner, fmt.Sprintf("integration-%d", time.Now().UnixNano()), "fixture", "unit")
+	k.Target, k.MCPDefinition = "unit", "fixture"
 	t.Cleanup(func() {
 		cleanup, c := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c()
@@ -195,7 +200,12 @@ func TestDockerMCPChoosesAndReportsFreePortWhenConfiguredPortIsOccupied(t *testi
 		t.Fatal(err)
 	}
 	r := mcp.NewDockerRuntime(s)
-	k := state.Key{Source: fmt.Sprintf("integration-port-%d", time.Now().UnixNano()), Package: "fixture", Environment: "synthetic", Target: "occupied"}
+	owner, err := s.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := state.NewInstanceKey(owner, fmt.Sprintf("integration-port-%d", time.Now().UnixNano()), "fixture", "occupied")
+	k.Target, k.MCPDefinition = "occupied", "fixture"
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()

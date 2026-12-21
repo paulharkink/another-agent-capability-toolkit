@@ -20,10 +20,11 @@ type InstanceSelection struct {
 // InstanceRecord keeps a configured instance visible even before runtime
 // registration. Profile aliases remain for source compatibility.
 type InstanceRecord struct {
-	Selection *InstanceSelection `json:"selection,omitempty"`
-	Key       Key                `json:"key"`
-	Name      string             `json:"name,omitempty"`
-	Local     bool               `json:"local,omitempty"`
+	Selection     *InstanceSelection `json:"selection,omitempty"`
+	Key           Key                `json:"key"`
+	Name          string             `json:"name,omitempty"`
+	Local         bool               `json:"local,omitempty"`
+	RuntimeShared bool               `json:"runtime_shared,omitempty"`
 }
 type ProfileSelection = InstanceSelection
 type ProfileRecord = InstanceRecord
@@ -32,35 +33,19 @@ type instanceLedger struct {
 	Version   int              `json:"version"`
 	Instances []InstanceRecord `json:"instances"`
 }
-type profileLedger struct {
-	Version  int             `json:"version"`
-	Profiles []ProfileRecord `json:"profiles"`
-}
 
 func (s *Store) instancesPath() string { return filepath.Join(s.root, "manager", "instances.json") }
-func (s *Store) profilesPath() string  { return filepath.Join(s.root, "manager", "profiles.json") }
 
 func (s *Store) loadInstances() (instanceLedger, error) {
 	var saved instanceLedger
 	err := readJSON(s.instancesPath(), &saved)
 	if errors.Is(err, os.ErrNotExist) {
-		var legacy profileLedger
-		legacyErr := readJSON(s.profilesPath(), &legacy)
-		if errors.Is(legacyErr, os.ErrNotExist) {
-			return instanceLedger{Version: 1}, nil
-		}
-		if legacyErr != nil {
-			return saved, legacyErr
-		}
-		if legacy.Version != 1 {
-			return saved, errors.New("unsupported instance state version")
-		}
-		return instanceLedger{Version: legacy.Version, Instances: legacy.Profiles}, nil
+		return instanceLedger{Version: 2}, nil
 	}
 	if err != nil {
 		return saved, err
 	}
-	if saved.Version != 1 {
+	if saved.Version != 2 {
 		return saved, errors.New("unsupported instance state version")
 	}
 	return saved, nil
@@ -85,11 +70,53 @@ func (s *Store) RecordInstance(instance InstanceRecord) error {
 	}
 	for i, current := range saved.Instances {
 		if current.Key == instance.Key {
+			instance.RuntimeShared = current.RuntimeShared
 			saved.Instances[i] = instance
 			return WriteJSON(s.instancesPath(), saved)
 		}
 	}
 	saved.Instances = append(saved.Instances, instance)
+	return WriteJSON(s.instancesPath(), saved)
+}
+
+func (s *Store) RuntimeSharing(key Key) (bool, error) {
+	records, err := s.Instances()
+	if err != nil {
+		return false, err
+	}
+	for _, record := range records {
+		if record.Key == key.Parent() {
+			return record.RuntimeShared, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) SetRuntimeSharing(key Key, shared bool) error {
+	if s.readonly {
+		return ErrReadOnly
+	}
+	parent := key.Parent()
+	owner, err := s.InstallationID()
+	if err != nil {
+		return err
+	}
+	if parent.InstanceID != InstanceID(owner, parent.Source, parent.Package, parent.Instance) {
+		return errors.New("only the owning AACT installation may configure runtime sharing")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	saved, err := s.loadInstances()
+	if err != nil {
+		return err
+	}
+	for i, record := range saved.Instances {
+		if record.Key == parent {
+			saved.Instances[i].RuntimeShared = shared
+			return WriteJSON(s.instancesPath(), saved)
+		}
+	}
+	saved.Instances = append(saved.Instances, InstanceRecord{Key: parent, Name: parent.Instance, Local: true, RuntimeShared: shared})
 	return WriteJSON(s.instancesPath(), saved)
 }
 

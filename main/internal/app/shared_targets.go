@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 )
@@ -30,7 +31,7 @@ func (s *Service) sharedTargetSpecs(p catalog.Package) ([]mcp.SharedTarget, erro
 		if definition.TargetNameReserved(target.Ref.Name) {
 			return nil, fmt.Errorf("target name %q is reserved by capability %q", target.Ref.Name, definition.ID)
 		}
-		key, err := s.Store.ResolveInstanceKey(target.Ref.PackID, p.ID, target.Ref.Name)
+		key, err := s.localTargetKey(definition, target.Ref)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +101,7 @@ func (s *Service) sharedTargetSpecs(p catalog.Package) ([]mcp.SharedTarget, erro
 func (s *Service) sharedTargetVaultEntries(p catalog.Package, key state.Key, targets []mcp.SharedTarget) ([][]string, map[string]string, error) {
 	unique := map[string][]string{}
 	for _, target := range targets {
-		key, err := s.Store.ResolveInstanceKey(s.Source.ID, p.ID, target.Name)
+		key, err := s.localTargetKey(p, config.InstanceRef{PackID: s.Source.ID, CapabilityID: p.ID, Name: target.Name})
 		if err != nil {
 			return nil, nil, err
 		}
