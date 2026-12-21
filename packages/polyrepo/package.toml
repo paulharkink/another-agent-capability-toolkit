@@ -12,6 +12,14 @@ reserved_names = ["local"]
 name = "polyrepo"
 
 [[instance.inputs]]
+name = "registration_name"
+type = "string"
+label = "MCP registration name"
+hint = "Choose a unique name when several gateways share a Docker engine."
+required = true
+default = "polyrepo"
+
+[[instance.inputs]]
 name = "local_port"
 type = "integer"
 label = "Polyrepo MCP port"
@@ -49,6 +57,7 @@ transport = "streamable-http"
 container_port = 8080
 endpoint_path = "/mcp"
 host_port_input = "local_port"
+registration_name_input = "registration_name"
 build_context = "./container"
 release_image = "ghcr.io/paulharkink/another-agent-capability-toolkit/polyrepo-mcp:v{aact_version}"
 env_inputs = { AACT_POLYREPO_LOCAL_ADDRESS = "local_address" }
