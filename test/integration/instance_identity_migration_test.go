@@ -207,6 +207,80 @@ func TestInstanceIdentityMigrationSeparateInstallations(t *testing.T) {
 	}
 }
 
+func TestIdentityMigrationArchivesEmptyOrphanAnswers(t *testing.T) {
+	store := identityMigrationStore(t, "11111111111111111111111111111111")
+	removed := state.LegacyIdentityKey{Source: "old-pack", Package: "find-session", Target: "default"}
+	unknown := state.LegacyIdentityKey{Source: "unremembered-pack", Package: "old-skill", Target: "default"}
+	configured := state.LegacyIdentityKey{Source: "old-pack", Package: "configured-skill", Target: "default"}
+	for _, key := range []state.LegacyIdentityKey{removed, unknown} {
+		identityMigrationAnswer(t, store, key, map[string]any{"version": 1, "values": map[string]any{}})
+	}
+	identityMigrationAnswer(t, store, configured, map[string]any{"version": 1, "values": map[string]any{"mode": "fixture"}})
+	if err := store.MigrateIdentities(context.Background(), nil,
+		state.IdentityMigrationCapability{Source: removed.Source, Package: removed.Package},
+		state.IdentityMigrationCapability{Source: configured.Source, Package: configured.Package}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []state.LegacyIdentityKey{removed, unknown} {
+		oldPath := filepath.Join(store.Root(), "answers", key.ID()+".json")
+		if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+			t.Fatalf("empty orphan answer remained active: %v", err)
+		}
+		if _, err := os.Stat(oldPath + ".aact-v1-backup"); err != nil {
+			t.Fatalf("empty orphan answer was not archived: %v", err)
+		}
+	}
+	owner, err := store.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := state.NewInstanceKey(owner, configured.Source, configured.Package, configured.Target)
+	key.Target = configured.Target
+	values, err := store.Answers(key)
+	if err != nil || values["mode"] != "fixture" {
+		t.Fatalf("unrecorded default skill settings were lost: %v, %v", values, err)
+	}
+	records, err := store.Instances()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Key.Parent() != key.Parent() {
+			t.Fatalf("migration created a phantom instance for an empty answer: %+v", record)
+		}
+	}
+}
+
+func TestIdentityMigrationRejectsUnresolvedOrphanData(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		answer   map[string]any
+		artifact bool
+	}{
+		{"populated values", map[string]any{"version": 1, "values": map[string]any{"mode": "fixture"}}, false},
+		{"unknown field", map[string]any{"version": 1, "values": map[string]any{}, "future_field": map[string]any{"setting": "fixture"}}, false},
+		{"associated artifact", map[string]any{"version": 1, "values": map[string]any{}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := identityMigrationStore(t, "11111111111111111111111111111111")
+			key := state.LegacyIdentityKey{Source: "unknown-pack", Package: "removed-skill", Target: "default"}
+			identityMigrationAnswer(t, store, key, test.answer)
+			if test.artifact {
+				identityMigrationFile(t, filepath.Join(store.Root(), "generated", key.ID(), "skill", "SKILL.md"), "# existing skill\n")
+			}
+			if err := store.MigrateIdentities(context.Background(), nil); err == nil {
+				t.Fatal("migration accepted unidentified data")
+			}
+			if _, err := os.Stat(filepath.Join(store.Root(), "answers", key.ID()+".json")); err != nil {
+				t.Fatalf("migration changed unidentified data before failing: %v", err)
+			}
+			if done, err := store.IdentitiesMigrated(); err != nil || done {
+				t.Fatalf("migration committed despite unresolved data: %v, %v", done, err)
+			}
+		})
+	}
+}
+
 func identityMigrationStore(t *testing.T, owner string) *state.Store {
 	t.Helper()
 	store, err := state.Open(t.TempDir())

@@ -453,6 +453,25 @@ func (s *Store) planIdentityMigration(observed []IdentityMigrationRuntime, capab
 				keys[k] = true
 			}
 		}
+		// Early skill-only capabilities saved their default settings without a
+		// preset or a persistent instance row. A populated answer for the
+		// exact default key is sufficient evidence of that instance; a bare
+		// empty answer left after removing a skill is not.
+		defaultKey := LegacyIdentityKey{Source: capability.Source, Package: capability.Package, Target: "default"}
+		if !keys[defaultKey] {
+			path := filepath.Join(s.root, "answers", defaultKey.ID()+".json")
+			empty, answerErr := emptyLegacyAnswer(path)
+			if answerErr != nil && !os.IsNotExist(answerErr) {
+				return plan, answerErr
+			}
+			artifacts, err := s.legacyIdentityArtifactsPresent(defaultKey.ID())
+			if err != nil {
+				return plan, err
+			}
+			if oldAliases[defaultKey.ID()] != "" || artifacts || (answerErr == nil && !empty) {
+				keys[defaultKey] = true
+			}
+		}
 		for id, path := range oldAliases {
 			k := LegacyIdentityKey{Source: capability.Source, Package: capability.Package, Target: filepath.Base(path), Environment: filepath.Base(filepath.Dir(path))}
 			if k.ID() == id {
@@ -599,6 +618,48 @@ func (s *Store) legacyDataPresent(id string) bool {
 	}
 	_, err := os.Stat(filepath.Join(s.root, "instances", id))
 	return err == nil
+}
+
+func (s *Store) legacyIdentityArtifactsPresent(id string) (bool, error) {
+	for _, dir := range []string{"instances", "generated"} {
+		if _, err := os.Lstat(filepath.Join(s.root, dir, id)); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// Match only the actual v1 answers schema. Unknown fields, malformed records,
+// symlinks, and any configured value or reference still require identification.
+func emptyLegacyAnswer(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false, err
+	}
+	var fields map[string]json.RawMessage
+	if err := readJSON(path, &fields); err != nil {
+		return false, err
+	}
+	var version int
+	if err := json.Unmarshal(fields["version"], &version); err != nil || version != 1 || fields["values"] == nil {
+		return false, nil
+	}
+	for name, raw := range fields {
+		switch name {
+		case "version":
+			continue
+		case "values", "active_input_groups", "pending_auth_input_groups", "vault_input_bindings", "table_edits":
+			var values map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &values); err != nil || len(values) != 0 {
+				return false, nil
+			}
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (s *Store) convertMigrationObservations(i *identityMigrationIndex, observed []IdentityMigrationRuntime, installations []legacyIdentityInstallation) ([]RuntimeReference, error) {
@@ -978,9 +1039,10 @@ func (s *Store) planIdentityData(plan *identityMigrationPlan, i *identityMigrati
 		plan.Links = append(plan.Links, link)
 	}
 	sort.Slice(plan.Links, func(a, b int) bool { return plan.Links[a].Path < plan.Links[b].Path })
-	// Hash-only answers cannot be decoded. Retain every unassociated file and
-	// present the collision before migrating so credentials/settings are not
-	// silently detached from a configured instance.
+	// An early release also stored empty answer records for skill-only
+	// defaults. Archive those orphan records when there is no associated
+	// authentication or generated state. Any unidentified data still blocks
+	// migration instead of silently detaching settings from their instance.
 	answers, err := os.ReadDir(filepath.Join(root, "answers"))
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -991,7 +1053,19 @@ func (s *Store) planIdentityData(plan *identityMigrationPlan, i *identityMigrati
 		}
 		id := strings.TrimSuffix(file.Name(), ".json")
 		if _, known := i.data[id]; !known {
-			return fmt.Errorf("cannot identify legacy answers %s; restore the corresponding instance record before upgrading", file.Name())
+			path := filepath.Join(root, "answers", file.Name())
+			empty, err := emptyLegacyAnswer(path)
+			if err != nil {
+				return err
+			}
+			artifacts, err := s.legacyIdentityArtifactsPresent(id)
+			if err != nil {
+				return err
+			}
+			if !empty || artifacts || oldAliases[id] != "" {
+				return fmt.Errorf("cannot identify legacy answers %s; restore the corresponding instance record before upgrading", file.Name())
+			}
+			plan.Moves = append(plan.Moves, identityMigrationMove{path, path + ".aact-v1-backup"})
 		}
 	}
 	return nil
