@@ -2621,6 +2621,10 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 				if browserSelected {
 					waitForAuthentication = mcp.WaitForBrowserAuthentication
 				}
+				_, upgrading := ctx.Value(upgradeReplacementKey{}).(string)
+				if upgrading {
+					waitForAuthentication = mcp.WaitForUpgradeAuthentication
+				}
 				authenticated, healthErr := waitForAuthentication(ctx, instance.URL, definition.HealthPath, healthHeaders)
 				if healthErr != nil {
 					if browserAuthenticate {
@@ -2634,7 +2638,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 					}
 				} else if browserAuthenticate {
 					return browserAttention(errors.New("authentication was not confirmed"))
-				} else if _, upgrading := ctx.Value(upgradeReplacementKey{}).(string); upgrading {
+				} else if upgrading {
 					return out, errors.New("MCP authentication was not confirmed")
 				}
 			} else if browserAuthenticate {

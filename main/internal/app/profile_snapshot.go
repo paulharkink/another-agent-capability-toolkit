@@ -12,7 +12,6 @@ import (
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/forms"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/mcp"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
@@ -114,13 +113,24 @@ func (s *Service) InstanceSnapshot(ctx context.Context, capabilityID string) (sn
 			snapshot.Profiles = append(snapshot.Profiles, row)
 			continue
 		}
-		_, _, values, _, e := s.instanceValuesForPreview(p, instance, key, InstanceRequest{})
+		resolvedPackage, resolvedInstance, values, _, e := s.instanceValuesForPreview(p, instance, key, InstanceRequest{})
+		var storedGroups map[string]string
+		if e == nil {
+			storedGroups, e = s.Store.ActiveInputGroups(key)
+		}
+		var fixed map[string]any
+		if e == nil {
+			fixed, e = fixedTargetInputs(resolvedPackage.Inputs, config.Target{Path: resolvedInstance.Path, InputPolicy: resolvedInstance.InputPolicy}, resolvedInstance.Raw)
+		}
 		if e != nil {
 			row.ConfigStatus = "invalid"
 			row.ConfigError = e.Error()
-		} else if e = forms.Validate(p.Inputs, values); e != nil {
-			row.ConfigStatus = "needs-input"
-			row.ConfigError = e.Error()
+		} else {
+			activeGroups := effectiveActiveInputGroups(resolvedPackage.Inputs, values, fixed, nil, storedGroups)
+			if e = validateProfileValuesForActiveGroups(resolvedPackage.Inputs, values, activeGroups); e != nil {
+				row.ConfigStatus = "needs-input"
+				row.ConfigError = e.Error()
+			}
 		}
 		if e != nil {
 			row.CompletionScopeError = e.Error()

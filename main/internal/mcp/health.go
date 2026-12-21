@@ -377,37 +377,50 @@ func WaitForAuthenticated(ctx context.Context, instanceURL, healthPath string, h
 // response is ready and returns immediately; only transport failures are
 // retried during startup.
 func WaitForAuthentication(ctx context.Context, instanceURL, healthPath string, headers http.Header) (bool, error) {
-	return waitForAuthentication(ctx, http.DefaultClient, instanceURL, healthPath, headers, 200*time.Millisecond, healthStartupWaitLimit)
+	return waitForAuthentication(ctx, http.DefaultClient, instanceURL, healthPath, headers, 200*time.Millisecond, healthStartupWaitLimit, false)
 }
 
 // WaitForBrowserAuthentication allows time for the running MCP to complete a
 // browser login before treating its authentication health as unavailable.
 func WaitForBrowserAuthentication(ctx context.Context, instanceURL, healthPath string, headers http.Header) (bool, error) {
-	return waitForAuthentication(ctx, http.DefaultClient, instanceURL, healthPath, headers, 200*time.Millisecond, 3*time.Minute)
+	return waitForAuthentication(ctx, http.DefaultClient, instanceURL, healthPath, headers, 200*time.Millisecond, 3*time.Minute, false)
 }
 
-func waitForAuthentication(ctx context.Context, client *http.Client, instanceURL, healthPath string, headers http.Header, interval, limit time.Duration) (bool, error) {
+// WaitForUpgradeAuthentication gives a replacement its startup window to
+// authenticate, including services whose health endpoint appears before their
+// underlying MCP server is ready.
+func WaitForUpgradeAuthentication(ctx context.Context, instanceURL, healthPath string, headers http.Header) (bool, error) {
+	return waitForAuthentication(ctx, http.DefaultClient, instanceURL, healthPath, headers, time.Second, healthStartupWaitLimit, true)
+}
+
+func waitForAuthentication(parent context.Context, client *http.Client, instanceURL, healthPath string, headers http.Header, interval, limit time.Duration, retryUnauthenticated bool) (bool, error) {
 	if interval <= 0 {
 		interval = 200 * time.Millisecond
 	}
 	if limit <= 0 {
 		limit = healthStartupWaitLimit
 	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	for {
 		authenticated, err := checkAuthenticated(ctx, client, instanceURL, healthPath, headers)
 		if err == nil {
-			return authenticated, nil
-		}
-		var transportErr healthTransportError
-		if !errors.As(err, &transportErr) {
-			return false, err
+			if authenticated || !retryUnauthenticated {
+				return authenticated, nil
+			}
+		} else {
+			var transportErr healthTransportError
+			if !errors.As(err, &transportErr) {
+				return false, err
+			}
 		}
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if err == nil && parent.Err() == nil {
+				return false, nil
+			}
 			return false, ctx.Err()
 		case <-timer.C:
 		}

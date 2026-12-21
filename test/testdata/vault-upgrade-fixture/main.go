@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/daemon"
@@ -11,9 +12,13 @@ import (
 )
 
 func main() {
+	delay, _ := time.ParseDuration(os.Getenv("FIXTURE_AUTH_DELAY"))
+	var firstProbe sync.Once
+	var readyAt time.Time
 	http.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		firstProbe.Do(func() { readyAt = time.Now().Add(delay) })
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"authenticated": authenticated()})
+		_ = json.NewEncoder(w).Encode(map[string]bool{"authenticated": !time.Now().Before(readyAt) && authenticated()})
 	})
 	http.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
