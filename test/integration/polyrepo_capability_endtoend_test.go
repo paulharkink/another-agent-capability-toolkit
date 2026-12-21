@@ -134,7 +134,7 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	localRef := config.InstanceRef{PackID: "fixture", CapabilityID: "polyrepo", Name: "polyrepo"}
-	if err := svc.UISaveInputs(ctx, viewmodel.SetupInstallRequest{SetupRequest: viewmodel.SetupRequest{Ref: localRef, InstanceOnly: true}, Inputs: map[string]any{"local_port": int64(18765), "local_address": "http://local.test:4096", "local_password": "local-secret"}}); err != nil {
+	if err := svc.UISaveInputs(ctx, viewmodel.SetupInstallRequest{SetupRequest: viewmodel.SetupRequest{Ref: localRef, InstanceOnly: true}, Inputs: map[string]any{"registration_name": "polyrepo-wsl", "local_port": int64(18765), "local_address": "http://local.test:4096", "local_password": "local-secret"}}); err != nil {
 		t.Fatalf("save instance settings: %v", err)
 	}
 	if err := svc.CreateInstance(ctx, config.InstanceRef{PackID: "fixture", CapabilityID: "polyrepo", Name: "local"}); err == nil || !strings.Contains(err.Error(), "reserved") {
@@ -157,6 +157,9 @@ func TestActualPolyrepoCapabilityConfiguresSharedRuntime(t *testing.T) {
 		t.Fatalf("unexpected runtime starts: %d / %d", len(runtime.specs), len(runtime.instances))
 	}
 	spec := runtime.specs[0]
+	if spec.RegistrationName != "polyrepo-wsl" {
+		t.Fatalf("expected the configured gateway registration name, got %q", spec.RegistrationName)
+	}
 	if spec.HostPort != 18765 || spec.Env["AACT_POLYREPO_LOCAL_ADDRESS"] != "http://local.test:4096" {
 		t.Fatalf("instance settings missing: port=%d env=%v", spec.HostPort, spec.Env)
 	}
