@@ -223,7 +223,9 @@ actions=['scan-b','save-b']
 	if !wait("beta-note") {
 		t.Fatal("beta edit did not appear")
 	}
-	send("\x1b[D\x1b[A\x13")
+	send("\x1b[D\x1b[A")
+	reset()
+	send("\x13")
 	alpha := filepath.Join(root, "agent", ".agents", "skills", "alpha", "SKILL.md")
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
@@ -236,6 +238,18 @@ actions=['scan-b','save-b']
 	data, _ := os.ReadFile(alpha)
 	if !strings.Contains(string(data), "alpha-repo:alpha-note") {
 		t.Fatalf("alpha save lost its scan or note: %q", data)
+	}
+	// The skill can be written before the asynchronous save finishes and the
+	// workspace accepts keyboard input again. Resize to obtain a fresh frame
+	// instead of depending on which portions the terminal renderer repaints.
+	reset()
+	if err := pty.Setsize(terminal, &pty.Winsize{Rows: 40, Cols: 132}); err != nil {
+		t.Fatal(err)
+	}
+	if !wait("Save Alpha") {
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("alpha save did not return to the workspace: %s", output.String())
 	}
 	send("\x1b[B\x13")
 	beta := filepath.Join(root, "agent", ".agents", "skills", "beta", "SKILL.md")

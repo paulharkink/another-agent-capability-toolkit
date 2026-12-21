@@ -244,6 +244,17 @@ actions=['scan-b','save-b']
 	if !strings.Contains(string(data), "alpha-repo:alpha-note") {
 		t.Fatalf("alpha save lost its scan or note: %q", data)
 	}
+	// Wait for the save to finish and the workspace to accept input again,
+	// obtaining a fresh frame from the terminal renderer.
+	reset()
+	if err := pty.Setsize(terminal, &pty.Winsize{Rows: 40, Cols: 132}); err != nil {
+		t.Fatal(err)
+	}
+	if !wait("Save Alpha") {
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("alpha save did not return to the workspace: %s", output.String())
+	}
 	send(strings.Repeat("\x1b[B", 2) + "\r")
 	beta := filepath.Join(root, "agent", ".agents", "skills", "beta", "SKILL.md")
 	deadline = time.Now().Add(8 * time.Second)
