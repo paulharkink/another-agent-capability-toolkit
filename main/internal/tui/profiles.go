@@ -196,7 +196,7 @@ func (m *Model) instanceDetails() []string {
 		return []string{m.selectedDetail(), "Enter / Esc Back"}
 	}
 	p := row.Instance
-	lines := []string{p.Key.Source + " / " + p.Key.Package, p.Key.Environment + " / " + p.Key.Target, "Runtime: " + p.RuntimeStatus + " · owner: " + p.Ownership, p.URL}
+	lines := []string{p.Key.Source + " / " + p.Key.Package, "Instance: " + p.Key.Instance, "Runtime: " + p.RuntimeStatus + " · owner: " + p.Ownership, p.URL}
 	if p.LocalLastAction != "" {
 		lines = append(lines, "Local last action: "+p.LocalLastAction+" · "+p.LocalLastActionAt.Format("2006-01-02 15:04:05"))
 	}

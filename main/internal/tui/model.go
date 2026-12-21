@@ -142,7 +142,20 @@ type targetCreationReturn struct {
 	preview                      *viewmodel.SetupPreview
 	destinationField, itemsField string
 }
-type operation struct{ action, source, packageID, agent, environment, target, mcp, profile string }
+type operation struct {
+	action, source, packageID, agent, environment, target, mcp, profile string
+	key                                                                 state.Key
+	ref                                                                 config.InstanceRef
+	instanceOnly                                                        bool
+}
+
+func runtimeOperation(action string, key state.Key, mcpName string) operation {
+	if mcpName != "" {
+		key.MCPDefinition = mcpName
+	}
+	return operation{action: action, source: key.Source, packageID: key.Package, target: firstNonempty(key.Target, key.Instance), mcp: key.MCPDefinition, key: key}
+}
+
 type loadedMsg struct {
 	capabilityInstances map[string]viewmodel.CapabilityInstanceSnapshot
 	catalog             []catalog.Package
@@ -708,7 +721,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				request := viewmodel.SetupInstallRequest{SetupRequest: m.packInstanceRequest(m.pendingSetup.Key), Inputs: inputs, ActiveInputGroups: m.form.ActiveInputGroups(), GeneratedSkill: definition.Skill}
-				if m.workspace.Managed != nil && m.workspace.Managed.Key.SharedInstance && (action.SectionID == sectionInstanceSettingsID || strings.HasPrefix(action.SectionID, "manifest-section:")) {
+				if m.workspace.Managed != nil && m.workspace.Managed.TargetsShareInstance && (action.SectionID == sectionInstanceSettingsID || strings.HasPrefix(action.SectionID, "manifest-section:")) {
 					request.InstanceOnly = true
 					request.Ref = m.workspace.InstanceRef
 					request.Ref.Name = m.workspace.Managed.Name
@@ -856,7 +869,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.output = reason
 					return m, nil
 				}
-				return m, m.run(operation{action: parts[0], source: m.workspace.Key.Source, packageID: m.workspace.Key.Package, environment: m.workspace.Key.Environment, target: m.workspace.Key.Target, mcp: parts[1]})
+				return m, m.run(m.workspaceRuntimeOperation(parts[0], parts[1]))
 			}
 			if parts[0] == "authenticate" || parts[0] == "browser-login" {
 				if reason := m.workspaceForeignRuntimeReason(parts[1]); reason != "" {
@@ -898,7 +911,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				m.workspace.cacheDraft(m.form.Values())
-				return m, m.run(operation{action: parts[0], source: m.workspace.Key.Source, packageID: m.workspace.Key.Package, environment: m.workspace.Key.Environment, target: m.workspace.Key.Target, mcp: parts[1]})
+				return m, m.run(m.workspaceRuntimeOperation(parts[0], parts[1]))
 			}
 		}
 		return m, nil
@@ -1300,7 +1313,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			previous := m.creatingTargetReturn
 			m.creatingTargetReturn = nil
 			group := *previous.workspace.Managed
-			group.Targets = append(append([]viewmodel.CapabilityInstance(nil), group.Targets...), viewmodel.CapabilityInstance{Ref: msg.ref, Key: state.Key{Source: msg.ref.PackID, Package: msg.ref.CapabilityID, Target: msg.ref.Name}})
+			key := group.Key.Parent()
+			key.Target = msg.ref.Name
+			msg.ref.InstanceID = key.InstanceID
+			group.Targets = append(append([]viewmodel.CapabilityInstance(nil), group.Targets...), viewmodel.CapabilityInstance{Ref: msg.ref, Key: key})
 			cmd := m.openTargetWorkspace(viewmodel.SetupRequest{Ref: msg.ref}, "Overview")
 			if m.workspace != nil {
 				m.workspace.Managed = &group
@@ -1327,10 +1343,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.retryOperation = nil
 		if m.workspace != nil && m.workspace.InstanceRef.CapabilityID != "" {
 			m.workspace.Key = msg.preview.Key
-			// The initial request key can omit the environment. The resolved
-			// preview is authoritative; refresh record-derived gates after adopting
-			// its complete key so Agent access and Runtime show the same state.
+			// Adopt the exact resolved key before projecting local registrations
+			// or runtime facts into this workspace.
+			m.workspace.InstanceRef = instanceRefForKey(msg.preview.Key)
 			m.workspace.Installed = m.targetHasInstallRecord(msg.preview.Key)
+			m.workspace.Instance = m.instanceForWorkspace(msg.preview.Key)
 		}
 		if m.workspace != nil && m.workspace.SectionID == sectionInputsID && msg.preview.Configured {
 			m.workspace.Section = "Agent access"
@@ -1347,16 +1364,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.workspace != nil && m.workspace.Managed != nil {
 			title += " · Instance " + m.workspace.Managed.Name
-		} else if m.instanceMode() {
-			title += " · Target " + msg.preview.Key.Target
-		} else if msg.preview.MCP && strings.TrimSpace(msg.preview.Key.Environment) != "" && strings.TrimSpace(msg.preview.Key.Target) != "" && msg.preview.Key.Target != "default" {
-			title += " · " + msg.preview.Key.Environment + " / " + msg.preview.Key.Target
+		} else if m.instanceMode() || msg.preview.MCP {
+			title += " · Instance " + msg.preview.Key.Instance
 		}
 		m.form.SetTitle(title)
 		if m.workspace != nil && m.workspace.Managed != nil {
 			m.form.SetContext("Instance: " + m.workspace.Managed.Name)
 		} else {
-			m.form.SetContext("Target: " + msg.preview.Key.Target)
+			m.form.SetContext("Instance: " + msg.preview.Key.Instance)
 		}
 	case loadedMsg:
 		m.applyLoaded(msg)
@@ -1763,12 +1778,12 @@ func (m *Model) rows() []string {
 		}
 		for _, inst := range m.inventory {
 			if inst.Component == "skill" {
-				rows = append(rows, "Installed "+inst.Key.Package+" · "+inst.AgentID+" · "+m.label(inst.Key.Source)+" · "+inst.Key.Environment+"/"+inst.Key.Target)
+				rows = append(rows, "Installed "+inst.Key.Package+" · "+inst.AgentID+" · "+m.label(inst.Key.Source)+" · "+inst.Key.Instance)
 			}
 		}
 	case "MCPs":
 		for _, inst := range m.mcps {
-			rows = append(rows, inst.Name+" · "+inst.Status+" · "+m.label(inst.Key.Source)+" · "+inst.Key.Environment+"/"+inst.Key.Target+"\n    "+inst.URL)
+			rows = append(rows, inst.Name+" · "+inst.Status+" · "+m.label(inst.Key.Source)+" · "+inst.Key.Instance+"\n    "+inst.URL)
 		}
 	case "Agents":
 		for _, agent := range m.agents {
@@ -1827,7 +1842,7 @@ func (m *Model) handleAction(stroke string) tea.Cmd {
 			index := m.selected - len(m.catalog)
 			if index >= 0 && index < len(installs) && (stroke == "u" || stroke == "delete") {
 				inst := installs[index]
-				return m.run(operation{action: "uninstall", source: inst.Key.Source, packageID: inst.Key.Package, agent: inst.AgentID, environment: inst.Key.Environment, target: inst.Key.Target})
+				return m.run(operation{action: "uninstall", source: inst.Key.Source, packageID: inst.Key.Package, agent: inst.AgentID, target: firstNonempty(inst.Key.Target, inst.Key.Instance), key: inst.Key})
 			}
 		}
 	case "MCPs":
@@ -1839,7 +1854,7 @@ func (m *Model) handleAction(stroke string) tea.Cmd {
 					m.output = "External registrations support status; use instance Actions to configure registrations."
 					return nil
 				}
-				op := operation{action: action, source: inst.Key.Source, packageID: inst.Key.Package, environment: inst.Key.Environment, target: inst.Key.Target, mcp: inst.Key.MCP, profile: inst.Key.MCPDefinition}
+				op := runtimeOperation(action, inst.Key, inst.Key.MCPDefinition)
 				return m.run(op)
 			}
 		}
@@ -1933,15 +1948,22 @@ func (m *Model) run(op operation) tea.Cmd {
 	return func() tea.Msg {
 		var output string
 		var err error
-		if instanceBackend, ok := backend.(configurationInstanceRunBackend); ok && m.instanceMode() && (op.action == "start" || op.action == "stop" || op.action == "prepare" || op.action == "authenticate" || op.action == "browser-login") {
-			output, err = instanceBackend.UIConfigurationInstanceRun(ctx, op.action, config.InstanceRef{PackID: op.source, CapabilityID: op.packageID, Name: op.target}, firstNonempty(op.mcp, op.profile))
-		} else if profileBackend, ok := backend.(configurationProfileRunBackend); ok && m.instanceMode() && (op.action == "start" || op.action == "stop" || op.action == "prepare" || op.action == "authenticate" || op.action == "browser-login") {
-			output, err = profileBackend.UIConfigurationProfileRun(ctx, op.action, config.InstanceRef{PackID: op.source, CapabilityID: op.packageID, Name: op.target}, firstNonempty(op.mcp, op.profile))
+		ref := config.InstanceRef{PackID: op.source, CapabilityID: op.packageID, Name: op.target, InstanceID: op.key.InstanceID}
+		if op.key.Instance != "" {
+			ref = instanceRefForKey(op.key)
+		}
+		if op.ref.CapabilityID != "" {
+			ref = op.ref
+		}
+		if instanceBackend, ok := backend.(configurationInstanceRunBackend); ok && !op.instanceOnly && m.instanceMode() && (op.action == "start" || op.action == "stop" || op.action == "prepare" || op.action == "authenticate" || op.action == "browser-login") {
+			output, err = instanceBackend.UIConfigurationInstanceRun(ctx, op.action, ref, firstNonempty(op.mcp, op.profile))
+		} else if profileBackend, ok := backend.(configurationProfileRunBackend); ok && !op.instanceOnly && m.instanceMode() && (op.action == "start" || op.action == "stop" || op.action == "prepare" || op.action == "authenticate" || op.action == "browser-login") {
+			output, err = profileBackend.UIConfigurationProfileRun(ctx, op.action, ref, firstNonempty(op.mcp, op.profile))
 		} else if op.mcp != "" || op.profile != "" {
 			if instanceBackend, ok := backend.(instanceRunBackend); ok {
-				output, err = instanceBackend.UIInstanceRun(ctx, op.action, state.Key{Source: op.source, Package: op.packageID, Environment: op.environment, Target: op.target, MCP: op.mcp, MCPDefinition: op.profile})
+				output, err = instanceBackend.UIInstanceRun(ctx, op.action, op.key)
 			} else if profileBackend, ok := backend.(profileRunBackend); ok {
-				output, err = profileBackend.UIProfileRun(ctx, op.action, state.Key{Source: op.source, Package: op.packageID, Environment: op.environment, Target: op.target, MCP: op.mcp, MCPDefinition: op.profile})
+				output, err = profileBackend.UIProfileRun(ctx, op.action, op.key)
 			} else {
 				return operationMsg{origin: origin, err: errors.New("backend does not support MCP-specific runtime actions"), target: op.target}
 			}

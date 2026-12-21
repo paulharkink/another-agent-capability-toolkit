@@ -16,7 +16,7 @@ func (s *Service) staleRuntimeRegistration(key state.Key, definition catalog.MCP
 	if err != nil {
 		return "", err
 	}
-	name, err := declaredRegistrationName(definition, key, values)
+	name, err := s.declaredRegistrationName(definition, key, values)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +36,7 @@ func (s *Service) refreshRuntimeRegistrations(ctx context.Context, key state.Key
 	if err != nil {
 		return err
 	}
-	name, err := declaredRegistrationName(definition, key, values)
+	name, err := s.declaredRegistrationName(definition, key, values)
 	if err != nil {
 		return err
 	}

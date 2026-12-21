@@ -42,6 +42,10 @@ func PlanMigration(ctx context.Context, source config.Source, store *Store) (Mig
 	if e := ctx.Err(); e != nil {
 		return plan, e
 	}
+	owner, e := store.InstallationID()
+	if e != nil && !(store.readonly && errors.Is(e, os.ErrNotExist)) {
+		return plan, e
+	}
 	existing, e := store.Installations()
 	if e != nil {
 		return plan, e
@@ -94,7 +98,7 @@ func PlanMigration(ctx context.Context, source config.Source, store *Store) (Mig
 			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s: %v", destination, e))
 			continue
 		}
-		row := Installation{Key: Key{Source: source.ID, Package: p.ID, Target: "default"}, AgentID: legacyAgentID(skillRoot, settings), Component: "skill", Destination: destination, SourcePath: origin, Mode: mode, Digest: digest}
+		row := Installation{Key: NewInstanceKey(owner, source.ID, p.ID, "default"), AgentID: legacyAgentID(skillRoot, settings), Component: "skill", Destination: destination, SourcePath: origin, Mode: mode, Digest: digest}
 		owned := false
 		conflict := false
 		for _, known := range existing {
@@ -160,7 +164,8 @@ func PlanMigration(ctx context.Context, source config.Source, store *Store) (Mig
 					plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("legacy authentication %s lacks a valid matching target", path))
 					continue
 				}
-				k := Key{Source: source.ID, Package: p.ID, Environment: environment.Name(), Target: target.Name()}
+				k := NewInstanceKey(owner, source.ID, p.ID, target.Name())
+				k.Target = target.Name()
 				ambiguous := false
 				for id, ownedPath := range aliases {
 					if id != k.ID() && filepath.Clean(ownedPath) == filepath.Clean(path) {

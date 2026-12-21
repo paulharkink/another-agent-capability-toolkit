@@ -21,6 +21,12 @@ By default, each target has its own instance. A Capability can instead declare
 that all its targets share one instance. Targets do not belong to multiple
 instances of the same Capability.
 
+A Capability Instance has a stable name and identity within its owning AACT
+installation. Its Docker containers carry that identity, the MCP definition
+name and, where applicable, the target name. The owner can allow other AACT
+installations using the same Docker engine to register the instance's MCPs with
+their agents. Runtime management remains with the owner.
+
 ## Profile
 
 A separately managed grouping of targets. A Profile can group targets from

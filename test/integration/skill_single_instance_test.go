@@ -39,7 +39,20 @@ func TestSkillOnlyCapabilityAllowsOneInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 1 || records[0].Name != "first" {
+	key, err := store.LocalInstanceKey("fixture", "single", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstTarget := key
+	firstTarget.Target = "first"
+	want := map[state.Key]bool{key: true, firstTarget: true}
+	for _, record := range records {
+		if !want[record.Key] || record.Name != "first" {
+			t.Fatalf("unexpected instance record: %+v", record)
+		}
+		delete(want, record.Key)
+	}
+	if len(want) != 0 {
 		t.Fatalf("existing instance was changed: %+v", records)
 	}
 	model := tui.New(svc)
@@ -126,7 +139,7 @@ func TestExistingSkillOnlyInstancesRemainAvailable(t *testing.T) {
 	}
 	p := catalog.Package{ID: "single", Name: "Single", Dir: root, Skill: &catalog.Skill{Name: "single"}, Inputs: []catalog.Input{{Name: "option", Type: "string"}}}
 	for _, name := range []string{"existing-a", "existing-b"} {
-		key := state.Key{Source: "fixture", Package: "single", Target: name}
+		key := fixtureTargetKey(t, store, "fixture", "single", name)
 		if err := store.RecordInstance(state.InstanceRecord{Key: key, Name: name, Local: true}); err != nil {
 			t.Fatal(err)
 		}

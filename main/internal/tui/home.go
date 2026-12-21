@@ -110,11 +110,7 @@ func (m *Model) contextRows() []contextRow {
 			{ID: "information", Label: "View saved information", Kind: "saved-information"},
 		}
 		for i, p := range m.profiles() {
-			target := p.Key.Target
-			if target == "" {
-				target = "default"
-			}
-			rows = append(rows, contextRow{ID: p.ID, Label: p.Key.Environment + " / " + target + " · " + p.Name + " · " + p.Status, Kind: "profile", ProfileIndex: i, Key: p.Key})
+			rows = append(rows, contextRow{ID: p.ID, Label: p.Key.Instance + " · " + p.Name + " · " + p.Status, Kind: "profile", ProfileIndex: i, Key: p.Key})
 		}
 		return rows
 	}
@@ -336,7 +332,7 @@ func (m *Model) profiles() []InstanceRow {
 				status = instanceStatusSummary(group.Targets[0])
 			}
 			row := InstanceRow{ID: group.Key.ID(), Key: group.Key, Name: group.Name, Status: status, Managed: &copy}
-			if !group.Key.SharedInstance && len(group.Targets) == 1 {
+			if !group.TargetsShareInstance && len(group.Targets) == 1 {
 				target := group.Targets[0]
 				row.Configuration = &target
 			}
@@ -550,11 +546,15 @@ func (m *Model) homeKey(stroke string) tea.Cmd {
 	case "delete", "backspace":
 		if m.home.Focus == ProfilesPane {
 			if row, ok := m.selectedContextProfile(); ok {
-				if row.Managed != nil && row.Managed.Key.SharedInstance {
+				if row.Configuration != nil && row.Configuration.Origin == "observed" {
+					m.output = runtimeManagedElsewhereReason
+					return nil
+				}
+				if row.Managed != nil && row.Managed.TargetsShareInstance {
 					m.output = "Removing a shared instance is not available here."
 					return nil
 				}
-				ref := config.InstanceRef{PackID: row.Key.Source, CapabilityID: row.Key.Package, Name: row.Key.Target}
+				ref := instanceRefForKey(row.Key)
 				m.deletingInstance = &ref
 				m.home.Modal = &modalState{Kind: "delete-confirm", Selected: 0}
 			}
@@ -603,6 +603,9 @@ func (m *Model) openContextRow() tea.Cmd {
 		if profile, found := m.selectedContextProfile(); found && profile.Managed != nil {
 			if len(profile.Managed.Targets) == 0 {
 				return m.openEmptySharedInstanceWorkspace(*profile.Managed)
+			}
+			if target := profile.Managed.Targets[0]; target.Origin == "observed" {
+				return m.openTargetWorkspace(viewmodel.SetupRequest{Ref: target.Ref}, "Agents")
 			}
 			cmd := m.openTargetWorkspace(m.packInstanceRequest(profile.Managed.Targets[0].Key), "Overview")
 			if m.workspace != nil {
@@ -703,7 +706,7 @@ func (m *Model) showSavedCapabilityInformation() {
 	if m.instanceSnapshot != nil {
 		for _, p := range runtimeInstances(m.instanceSnapshot) {
 			if p.Key.Source == c.Source && p.Key.Package == c.Package {
-				info += " Saved target: " + p.Key.Environment + " / " + p.Key.Target + "."
+				info += " Saved instance: " + p.Key.Instance + "."
 			}
 		}
 	}
@@ -768,7 +771,7 @@ func (m *Model) homeMenuItems() []homeMenuItem {
 		if row, selected := m.selectedContextProfile(); selected {
 			if m.skillOnlyWithoutInputs(c) {
 				items = append(items, homeMenuItem{"Agent access…", "agents", ""})
-			} else if row.Managed == nil || !row.Managed.Key.SharedInstance {
+			} else if (row.Managed == nil || !row.Managed.TargetsShareInstance) && (row.Configuration == nil || row.Configuration.Origin != "observed") {
 				label := "Delete target " + row.Name + string(rune(8230))
 				if row.Configuration != nil && row.Configuration.Origin == "pack" {
 					label = "Reset " + row.Name + " to pack preset" + string(rune(8230))
@@ -966,7 +969,7 @@ func (m *Model) modalKey(stroke string) tea.Cmd {
 			m.home.Modal = &modalState{Kind: "details", Parent: m.home.Modal}
 		case "delete-instance":
 			if row, ok := m.selectedContextProfile(); ok {
-				ref := config.InstanceRef{PackID: row.Key.Source, CapabilityID: row.Key.Package, Name: row.Key.Target}
+				ref := instanceRefForKey(row.Key)
 				m.deletingInstance = &ref
 				m.home.Modal = &modalState{Kind: "delete-confirm", Selected: 0}
 			}
@@ -999,7 +1002,7 @@ func (m *Model) homeOperation(action string) tea.Cmd {
 				return nil
 			}
 			if action == "configure" || action == "parameters" {
-				return m.openTargetWorkspace(m.packInstanceRequest(state.Key{Source: c.Source, Package: c.Package, Target: "default"}), "Overview")
+				return m.openTargetWorkspace(m.packInstanceRequest(state.Key{Source: c.Source, Package: c.Package, Instance: "default", Target: "default"}), "Overview")
 			}
 		}
 		if action == "create-profile" {
@@ -1091,7 +1094,7 @@ func (m *Model) homeOperation(action string) tea.Cmd {
 				return nil
 			}
 			m.home.Modal = nil
-			op := operation{action: kind, source: p.Key.Source, packageID: p.Key.Package, environment: p.Key.Environment, target: p.Key.Target, mcp: p.Key.MCP}
+			op := runtimeOperation(kind, p.Key, p.Key.MCPDefinition)
 			return m.run(op)
 		}
 	}
@@ -1247,7 +1250,7 @@ func (m *Model) selectedDetail() string {
 			if p.Configuration != nil {
 				return c.Name + " · Target " + p.Name + " · " + instanceStatusSummary(*p.Configuration)
 			}
-			return fmt.Sprintf("%s / %s / %s / %s · %s · %s", p.Key.Source, p.Key.Package, p.Key.Environment, p.Key.Target, p.Name, p.URL) + " · owner: " + p.Runtime.Ownership
+			return fmt.Sprintf("%s / %s / %s · %s · %s", p.Key.Source, p.Key.Package, p.Key.Instance, p.Name, p.URL) + " · owner: " + p.Runtime.Ownership
 		}
 		if row, ok := m.selectedContextRow(); ok {
 			return c.Name + " · " + row.Label
@@ -1367,14 +1370,7 @@ func (m *Model) homeView() tea.View {
 				contextDisplay = append(contextDisplay, displayRow{text: "No targets yet — configure/install to create one", contextIndex: -1, kind: "empty"})
 			} else {
 				for i, p := range ps {
-					environment, target := p.Key.Environment, p.Key.Target
-					if environment == "" {
-						environment = "No preset"
-					}
-					if target == "" {
-						target = "default"
-					}
-					contextDisplay = append(contextDisplay, displayRow{text: environment + " / " + target + " · Runtime · " + p.Name + " · " + p.Status, contextIndex: i + 2, kind: "action"})
+					contextDisplay = append(contextDisplay, displayRow{text: p.Key.Instance + " · Runtime · " + p.Name + " · " + p.Status, contextIndex: i + 2, kind: "action"})
 				}
 			}
 		}

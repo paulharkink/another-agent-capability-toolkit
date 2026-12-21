@@ -31,7 +31,7 @@ func TestDetachedDaemonApprovalAndCredentialScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	namespace := (state.Key{Source: "fixture", Package: "cluster-inspector", Target: "synthetic"}).ID()
+	namespace := state.NewInstanceKey("11111111111111111111111111111111", "fixture", "cluster-inspector", "synthetic").ID()
 	t.Setenv("AACT_VAULT_API_BIND_IP", "127.0.0.1")
 	t.Setenv("AACT_APPROVAL_AUTOSTART", "0")
 	control, err := vault.ControlTokenForVault(path, password)

@@ -454,7 +454,7 @@ func (m *Model) workspaceObservedForeignCapability() *viewmodel.CapabilityInstan
 		return nil
 	}
 	for _, instance := range capabilityInstances(snapshot) {
-		if capabilityInstanceKey(instance) != m.workspace.Key || instance.Origin != "observed" || instance.ConfigStatus != "read-only" || instance.Ownership != "other-aact" {
+		if capabilityInstanceKey(instance).Parent() != m.workspace.Key.Parent() || instance.Origin != "observed" || instance.ConfigStatus != "read-only" || instance.Ownership != "other-aact" {
 			continue
 		}
 		copy := instance
@@ -504,7 +504,7 @@ func (m *Model) refreshObservedWorkspaceFacts() {
 	}
 	m.form.SetSectionActionsID(sectionEndpointID, forms.FormAction{ID: "check-connection", Label: "Check connection", Disabled: checkDisabled})
 	m.form.SetSectionContentID(sectionInformationID, []string{
-		"Observed target: Capability Pack " + key.Source + " · Capability " + key.Package + " · Environment " + nonempty(key.Environment, "(none)") + " · Target " + nonempty(key.Target, "default"),
+		"Observed instance: Capability Pack " + key.Source + " · Capability " + key.Package + " · Instance " + key.Instance,
 		"Observed endpoint: " + nonempty(profile.URL, "unavailable"),
 		"Observed transport: " + nonempty(profile.Transport, "unknown"),
 		"Runtime status: " + nonempty(profile.RuntimeStatus, "unknown"),
@@ -561,6 +561,12 @@ func (m *Model) switchManagedTarget(name, section string) tea.Cmd {
 		if m.pendingSetupItemsField != "" && m.form.HasUnsavedField(m.pendingSetupItemsField) {
 			instanceDraft[m.pendingSetupItemsField] = values[m.pendingSetupItemsField]
 		}
+		if m.pendingSetup != nil {
+			field := m.pendingSetup.RuntimeSharingField
+			if field != "" && m.form.HasUnsavedField(field) {
+				instanceDraft[field] = values[field]
+			}
+		}
 		drafts[""] = instanceDraft
 		drafts[previous.Key.Target] = targetDraft
 	}
@@ -607,9 +613,7 @@ func workspaceInformationLines(preview viewmodel.SetupPreview, width int) []stri
 	if instancePath != "" {
 		lines = append(lines, "Target: "+preview.Key.Target, "Pack target TOML (read-only): "+instancePath)
 	} else if preview.TargetPath != "" {
-		lines = append(lines, "Environment: "+preview.Key.Environment+" · Target: "+preview.Key.Target, "Exact TOML: "+preview.TargetPath)
-	} else if preview.Key.Environment != "" && preview.Key.Target != "" && preview.Key.Target != "default" {
-		lines = append(lines, "Selected preset: "+preview.Key.Environment+" / "+preview.Key.Target)
+		lines = append(lines, "Target: "+preview.Key.Target, "Exact TOML: "+preview.TargetPath)
 	}
 	instanceTOML := preview.InstanceTOML
 	if instanceTOML == "" {
@@ -764,7 +768,7 @@ func (m *Model) instanceForMCPName(name string) *viewmodel.Instance {
 	}
 	if m.workspace.InstanceRef.CapabilityID != "" {
 		for _, p := range m.capabilityInstances[m.workspace.Key.Package].Instances {
-			if p.Key != m.workspace.Key {
+			if p.Key != m.workspace.Key && !(p.Origin == "observed" && p.Key.Parent() == m.workspace.Key.Parent()) {
 				continue
 			}
 			for _, r := range p.MCPs {
@@ -777,24 +781,32 @@ func (m *Model) instanceForMCPName(name string) *viewmodel.Instance {
 	key := m.workspace.Key
 	if snapshot := m.workspace.InstanceSnapshot; snapshot != nil {
 		for _, profile := range runtimeInstances(snapshot) {
-			if profile.Key.Source == key.Source && profile.Key.Package == key.Package && profile.Key.Environment == key.Environment && profile.Key.Target == key.Target && profile.Key.MCP == name {
+			if profile.Key.Parent() == key.Parent() && (profile.Key.Target == "" || profile.Key.Target == key.Target) && profile.Key.MCPDefinition == name {
 				copy := profile
 				return &copy
 			}
 		}
 	}
 	for _, instance := range m.mcps {
-		if instance.Key.Source == key.Source && instance.Key.Package == key.Package && instance.Key.Environment == key.Environment && instance.Key.Target == key.Target && instance.Key.MCP == name {
+		if instance.Key.Parent() == key.Parent() && (instance.Key.Target == "" || instance.Key.Target == key.Target) && instance.Key.MCPDefinition == name {
 			return &viewmodel.Instance{Key: instance.Key, Name: instance.Name, URL: instance.URL, RuntimeStatus: instance.Status, Ownership: instance.Ownership}
 		}
 	}
-	if m.workspace.Instance != nil && m.workspace.Instance.Key.MCP == name {
+	if m.workspace.Instance != nil && m.workspace.Instance.Key.MCPDefinition == name {
 		copy := *m.workspace.Instance
 		return &copy
 	}
-	if m.workspace.Instance != nil && m.workspace.Instance.Key.MCP == "" && m.workspace.Preview != nil && len(m.workspace.Preview.MCPDefinitions) == 1 {
+	if m.workspace.Instance != nil && m.workspace.Instance.Key.MCPDefinition == "" && m.workspace.Preview != nil {
+		emptyShared := m.workspace.Managed != nil && m.workspace.Managed.TargetsShareInstance && key.Target == "" && m.workspace.Instance.Ownership == "local" && m.workspace.Instance.RuntimeStatus == "never-started"
+		if len(m.workspace.Preview.MCPDefinitions) != 1 && !emptyShared {
+			return nil
+		}
 		copy := *m.workspace.Instance
-		copy.Key.MCP = name
+		if observedKey, ok := m.workspace.Preview.MCPDefinitionKeys[name]; ok {
+			copy.Key = observedKey
+		} else {
+			copy.Key.MCPDefinition = name
+		}
 		return &copy
 	}
 	return nil
@@ -809,7 +821,7 @@ func (m *Model) runtimeStatusForMCP(name string) *viewmodel.RuntimeStatus {
 		return nil
 	}
 	for _, instance := range capabilityInstances(snapshot) {
-		if instance.Key != m.workspace.Key {
+		if instance.Key != m.workspace.Key && !(instance.Origin == "observed" && instance.Key.Parent() == m.workspace.Key.Parent()) {
 			continue
 		}
 		for i := range instance.MCPs {
@@ -821,6 +833,21 @@ func (m *Model) runtimeStatusForMCP(name string) *viewmodel.RuntimeStatus {
 	return nil
 }
 
+func (m *Model) workspaceRuntimeOperation(action, name string) operation {
+	key := m.workspace.Key
+	if profile := m.instanceForMCPName(name); profile != nil && profile.Key.MCPDefinition == name {
+		key = profile.Key
+	} else if m.workspace.Preview != nil {
+		if exact, ok := m.workspace.Preview.MCPDefinitionKeys[name]; ok {
+			key = exact
+		}
+	}
+	op := runtimeOperation(action, key, name)
+	op.ref = instanceRefForKey(m.workspace.Key)
+	op.instanceOnly = m.workspace.Key.Target == "" && m.workspace.Managed != nil && m.workspace.Managed.TargetsShareInstance
+	return op
+}
+
 func (m *Model) legacyWorkspaceMCP() *viewmodel.Instance {
 	if m.workspace == nil {
 		return nil
@@ -828,14 +855,14 @@ func (m *Model) legacyWorkspaceMCP() *viewmodel.Instance {
 	key := m.workspace.Key
 	if m.workspace.Instance != nil {
 		profile := *m.workspace.Instance
-		if profile.Key.Source == key.Source && profile.Key.Package == key.Package && profile.Key.Environment == key.Environment && profile.Key.Target == key.Target {
+		if profile.Key.Parent() == key.Parent() && (profile.Key.Target == "" || profile.Key.Target == key.Target) {
 			return &profile
 		}
 	}
 	matches := []viewmodel.Instance{}
 	if snapshot := m.workspace.InstanceSnapshot; snapshot != nil {
 		for _, profile := range runtimeInstances(snapshot) {
-			if profile.Key.Source == key.Source && profile.Key.Package == key.Package && profile.Key.Environment == key.Environment && profile.Key.Target == key.Target {
+			if profile.Key.Parent() == key.Parent() && (profile.Key.Target == "" || profile.Key.Target == key.Target) {
 				matches = append(matches, profile)
 			}
 		}
@@ -913,7 +940,7 @@ func (m *Model) workspaceOverviewAction(stroke string) (bool, tea.Cmd) {
 			} else {
 				profile = m.legacyWorkspaceMCP()
 				if profile != nil {
-					mcpName = profile.Key.MCP
+					mcpName = profile.Key.MCPDefinition
 				}
 			}
 			if profile == nil && m.workspace.Instance != nil {
@@ -937,7 +964,7 @@ func (m *Model) workspaceOverviewAction(stroke string) (bool, tea.Cmd) {
 				return true, nil
 			}
 			m.workspace.cacheDraft(m.form.Values())
-			return true, m.run(operation{action: "start", source: m.workspace.Key.Source, packageID: m.workspace.Key.Package, environment: m.workspace.Key.Environment, target: m.workspace.Key.Target, mcp: mcpName})
+			return true, m.run(m.workspaceRuntimeOperation("start", mcpName))
 		}
 		if m.workspace.Preview == nil || len(m.workspace.Preview.MCPDefinitions) > 1 {
 			m.output = "Choose a specific MCP under Runtime to stop it."
@@ -951,7 +978,7 @@ func (m *Model) workspaceOverviewAction(stroke string) (bool, tea.Cmd) {
 		} else {
 			profile = m.legacyWorkspaceMCP()
 			if profile != nil {
-				definition.Name = profile.Key.MCP
+				definition.Name = profile.Key.MCPDefinition
 			}
 		}
 		if profile == nil {
@@ -964,7 +991,7 @@ func (m *Model) workspaceOverviewAction(stroke string) (bool, tea.Cmd) {
 			return true, nil
 		}
 		m.workspace.cacheDraft(m.form.Values())
-		return true, m.run(operation{action: "stop", source: m.workspace.Key.Source, packageID: m.workspace.Key.Package, environment: m.workspace.Key.Environment, target: m.workspace.Key.Target, mcp: definition.Name})
+		return true, m.run(m.workspaceRuntimeOperation("stop", definition.Name))
 	default:
 		return false, nil
 	}
@@ -1166,7 +1193,7 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 		definitions := append([]catalog.MCP(nil), preview.MCPDefinitions...)
 		if len(definitions) == 0 {
 			if profile := m.legacyWorkspaceMCP(); profile != nil {
-				definitions = append(definitions, catalog.MCP{Name: profile.Key.MCP})
+				definitions = append(definitions, catalog.MCP{Name: profile.Key.MCPDefinition})
 			}
 		}
 		for _, definition := range definitions {
@@ -1184,8 +1211,11 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 			}
 			child := m.runtimeStatusForMCP(definition.Name)
 			runtimeLine := label + " · status: " + status + " · ownership: " + owner + " · endpoint: " + endpoint
-			instanceName := preview.Key.Target
-			targetNames := []string{preview.Key.Target}
+			instanceName := preview.Key.Instance
+			var targetNames []string
+			if preview.Key.Target != "" {
+				targetNames = []string{preview.Key.Target}
+			}
 			if m.workspace.Managed != nil {
 				instanceName = m.workspace.Managed.Name
 				targetNames = nil
@@ -1194,12 +1224,11 @@ func (m *Model) configureWorkspaceForm(preview viewmodel.SetupPreview) {
 						targetNames = append(targetNames, target.Ref.Name)
 					}
 				}
-			} else if child != nil && child.Key.SharedInstance {
-				instanceName = preview.Key.Package
+			} else if child != nil && child.Key.Target == "" {
 				targetNames = nil
 				for _, target := range capabilityInstances(m.capabilityInstances[preview.Key.Package]) {
-					if target.Ref.Name != "" {
-						targetNames = append(targetNames, target.Ref.Name)
+					if target.Key.Parent() == preview.Key.Parent() && target.Key.Target != "" {
+						targetNames = append(targetNames, target.Key.Target)
 					}
 				}
 			}
@@ -1553,7 +1582,7 @@ func (m *Model) runtimeAuthenticateDisabledReason(mcpName string, row InstanceRo
 				return ""
 			}
 		}
-		exactMCP := row.Key.MCP == mcpName || row.Key.MCPDefinition == mcpName || (row.Instance != nil && row.Instance.Name == mcpName)
+		exactMCP := row.Key.MCPDefinition == mcpName || (row.Instance != nil && row.Instance.Name == mcpName)
 		if row.Instance == nil || !exactMCP || strings.ToLower(strings.TrimSpace(row.Status)) != "running" {
 			return "Start this MCP before logging in"
 		}
@@ -1566,7 +1595,7 @@ func (m *Model) runtimeAuthenticateDisabledReason(mcpName string, row InstanceRo
 	if command.Target != "container" {
 		return ""
 	}
-	exactMCP := row.Key.MCP == mcpName || row.Key.MCPDefinition == mcpName || (row.Instance != nil && row.Instance.Name == mcpName)
+	exactMCP := row.Key.MCPDefinition == mcpName || (row.Instance != nil && row.Instance.Name == mcpName)
 	if row.Instance == nil || !exactMCP || strings.ToLower(strings.TrimSpace(row.Status)) != "running" {
 		return "Start this MCP before logging in"
 	}
@@ -1651,7 +1680,7 @@ func managedWorkspaceSections(preview viewmodel.SetupPreview, defs []catalog.Inp
 		}
 	}
 	for _, def := range defs {
-		if def.Name == preview.ItemFieldName || def.Name == destinationField || scopes[def.Name] == "instance" {
+		if def.Name == preview.ItemFieldName || def.Name == destinationField || def.Name == preview.RuntimeSharingField || scopes[def.Name] == "instance" {
 			instanceFields = append(instanceFields, def.Name)
 			continue
 		}
@@ -1672,7 +1701,7 @@ func managedWorkspaceSections(preview viewmodel.SetupPreview, defs []catalog.Inp
 			sections = append(sections, forms.FormSection{ID: "target:" + target.Ref.Name + ":shared", Title: "Shared inputs: " + target.Ref.Name, Fields: sharedFields})
 		}
 	}
-	if instance.Key.SharedInstance {
+	if instance.TargetsShareInstance {
 		sections = append(sections, forms.FormSection{ID: "instance:create-target", Title: "Create target…"})
 	}
 	if preview.MCP {

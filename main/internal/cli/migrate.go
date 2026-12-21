@@ -26,7 +26,7 @@ func runMigration(ctx context.Context, src config.Source, store *state.Store, ap
 			fmt.Fprintf(out, "adopt %s: %s\n", r.Key.Package, r.Destination)
 		}
 		for _, a := range plan.Auth {
-			fmt.Fprintf(out, "adopt auth %s/%s/%s: %s\n", a.Key.Package, a.Key.Environment, a.Key.Target, a.Path)
+			fmt.Fprintf(out, "adopt auth %s/%s: %s\n", a.Key.Package, a.Key.Instance, a.Path)
 		}
 		for _, conflict := range plan.Conflicts {
 			fmt.Fprintln(out, "conflict:", conflict)

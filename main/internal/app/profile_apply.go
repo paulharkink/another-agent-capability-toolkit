@@ -222,6 +222,22 @@ func (s *Service) agentScope(id string) agents.Scope {
 	}
 	return agents.Scope{ID: id}
 }
+func (s *Service) localTargetKey(p catalog.Package, ref config.InstanceRef) (state.Key, error) {
+	name := ref.Name
+	if p.InstanceMapping() == "shared" {
+		name = p.ID
+	}
+	key, err := s.Store.LocalInstanceKey(s.Source.ID, p.ID, name)
+	if err != nil {
+		return key, err
+	}
+	if ref.InstanceID != "" && ref.InstanceID != key.InstanceID {
+		return state.Key{}, invalid(errors.New("selected instance is not configured by this AACT installation"))
+	}
+	key.Target = ref.Name
+	return key, nil
+}
+
 func (s *Service) loadInstance(ref config.InstanceRef) (catalog.Package, config.Instance, state.Key, error) {
 	p, err := s.packageByID(ref.CapabilityID)
 	if err != nil {
@@ -248,12 +264,14 @@ func (s *Service) loadInstance(ref config.InstanceRef) (catalog.Package, config.
 		}
 		ref.Name = instances[0].Ref.Name
 	}
-	key, err := s.Store.ResolveInstanceKey(s.Source.ID, p.ID, ref.Name)
+	key, err := s.localTargetKey(p, ref)
 	if err != nil {
 		return p, config.Instance{}, key, err
 	}
+	ref.InstanceID = key.InstanceID
 	instance, err := config.LoadInstance(s.Source.CapabilityPack(), p.ID, ref.Name)
 	if err == nil {
+		instance.Ref.InstanceID = key.InstanceID
 		return instance.WithVaultInputMappings(p), instance, key, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -292,7 +310,7 @@ func (s *Service) instancesForCapability(id string) ([]config.Instance, error) {
 		return nil, err
 	}
 	for _, r := range records {
-		if r.Key.Source != s.Source.ID || r.Key.Package != id || !r.Local || r.Key.SharedInstance || r.Key.MCP != "" || r.Key.MCPDefinition != "" {
+		if r.Key.Source != s.Source.ID || r.Key.Package != id || !r.Local || r.Key.Target == "" || r.Key.MCPDefinition != "" {
 			continue
 		}
 		found := false
@@ -322,7 +340,10 @@ func (s *Service) CreateSharedInstance(ctx context.Context, capabilityID string)
 	if p.InstanceMapping() != "shared" {
 		return invalid(errors.New("capability does not use a shared instance"))
 	}
-	key := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+	key, err := s.Store.LocalInstanceKey(s.Source.ID, p.ID, p.ID)
+	if err != nil {
+		return err
+	}
 	return s.Store.WithLock(ctx, func() error {
 		records, err := s.Store.Instances()
 		if err != nil {
@@ -356,7 +377,7 @@ func (s *Service) CreateInstance(ctx context.Context, ref config.InstanceRef) er
 	if p.TargetNameReserved(ref.Name) {
 		return invalid(fmt.Errorf("target name %q is reserved by capability %q", ref.Name, p.ID))
 	}
-	key, err := s.Store.ResolveInstanceKey(s.Source.ID, ref.CapabilityID, ref.Name)
+	key, err := s.localTargetKey(p, ref)
 	if err != nil {
 		return err
 	}
@@ -376,20 +397,23 @@ func (s *Service) CreateInstance(ctx context.Context, ref config.InstanceRef) er
 		if p.HasSkill() && !p.HasMCP() && len(p.Plugins) == 0 && p.InstanceMapping() != "shared" && len(existing) != 0 {
 			return invalid(errors.New("skill-only capabilities can have only one instance"))
 		}
-		if p.InstanceMapping() == "shared" {
-			records, err := s.Store.Instances()
-			if err != nil {
-				return err
+		records, err := s.Store.Instances()
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, record := range records {
+			if record.Key == key.Parent() {
+				found = true
+				break
 			}
-			found := false
-			for _, record := range records {
-				if record.Key == sharedInputKey(key) {
-					found = true
-					break
-				}
-			}
-			if !found {
+		}
+		if !found {
+			if p.InstanceMapping() == "shared" {
 				return invalid(errors.New("create the shared instance before adding a target"))
+			}
+			if err := s.Store.RecordInstance(state.InstanceRecord{Key: key.Parent(), Name: key.Instance, Local: true}); err != nil {
+				return err
 			}
 		}
 		return s.Store.RecordInstance(state.InstanceRecord{Key: key, Name: ref.Name, Local: true})
@@ -895,7 +919,10 @@ func (s *Service) loadSharedInstance(ctx context.Context, capabilityID string) (
 	if p.InstanceMapping() != "shared" {
 		return catalog.Package{}, config.Instance{}, state.Key{}, invalid(errors.New("capability does not use a shared instance"))
 	}
-	key := state.Key{Source: s.Source.ID, Package: p.ID, SharedInstance: true}
+	key, err := s.Store.LocalInstanceKey(s.Source.ID, p.ID, p.ID)
+	if err != nil {
+		return catalog.Package{}, config.Instance{}, state.Key{}, err
+	}
 	records, err := s.Store.Instances()
 	if err != nil {
 		return catalog.Package{}, config.Instance{}, state.Key{}, err
@@ -923,7 +950,7 @@ func (s *Service) loadSharedInstance(ctx context.Context, capabilityID string) (
 	delete(manifest, "shared")
 	delete(manifest, "target")
 	p.Inputs, p.RawManifest, p.Target, p.Shared, p.UI = instanceInputs, manifest, nil, nil, nil
-	ref := config.InstanceRef{PackID: s.Source.ID, CapabilityID: p.ID, Name: p.ID}
+	ref := config.InstanceRef{PackID: s.Source.ID, CapabilityID: p.ID, Name: p.ID, InstanceID: key.InstanceID}
 	pr := config.Instance{Ref: ref, Raw: map[string]any{}}
 	return p, pr, key, nil
 }
@@ -938,7 +965,11 @@ func (s *Service) PreviewSharedInstance(ctx context.Context, capabilityID string
 
 func (s *Service) loadRequestedInstance(ctx context.Context, q InstanceRequest) (catalog.Package, config.Instance, state.Key, error) {
 	if q.InstanceOnly {
-		return s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+		p, pr, key, err := s.loadSharedInstance(ctx, q.Ref.CapabilityID)
+		if err == nil && q.Ref.InstanceID != "" && q.Ref.InstanceID != key.InstanceID {
+			err = invalid(errors.New("instance belongs to another AACT installation"))
+		}
+		return p, pr, key, err
 	}
 	return s.loadInstance(q.Ref)
 }
@@ -954,6 +985,12 @@ func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, 
 	preview := viewmodel.SetupPreview{Key: key, PackageName: p.Name, PackRoot: s.Source.Root, InstancePath: pr.Path, ProfilePath: pr.Path, InstanceOrigin: "local", ProfileOrigin: "local", MCP: p.HasMCP(), MCPDefinitions: mcpDefinitions, MCPDefinitionKeys: mcpDefinitionKeys, PluginDefinitions: p.PluginDefinitions(), CredentialState: credentialState, CredentialNote: credentialNote}
 	if err != nil {
 		return preview, err
+	}
+	if p.HasMCP() {
+		preview.RuntimeShared, err = s.Store.RuntimeSharing(key)
+		if err != nil {
+			return preview, err
+		}
 	}
 	storedGroups, err := s.Store.ActiveInputGroups(key)
 	if err != nil {
@@ -1088,10 +1125,7 @@ func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, 
 		preview.Inputs = append(preview.Inputs, input)
 	}
 	records, _ := s.Store.Instances()
-	selectionKey := key
-	if p.InstanceMapping() == "shared" {
-		selectionKey = sharedInputKey(key)
-	}
+	selectionKey := key.Parent()
 	ids := q.ItemIDs
 	defaultSelection := q.DefaultSelection
 	for _, r := range records {
@@ -1230,7 +1264,7 @@ func (s *Service) previewLoadedInstance(ctx context.Context, q InstanceRequest, 
 						}
 					}
 					observation, e := a.Observe(ctx, scope, agents.ObservationRequest{IncludeInventory: true, Key: key, Managed: profileManagedRows(achievedRows, key, id)})
-					row.Selected = e == nil && observedSelectionComplete(p, preview.SelectedItemIDs, values, key, observation)
+					row.Selected = e == nil && s.observedSelectionComplete(p, preview.SelectedItemIDs, values, key, observation)
 				}
 			}
 		}
@@ -1329,10 +1363,10 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			return out, err
 		}
 		key = q.observedForeign.Parent
-		if key.Source != s.Source.ID || key.Package != p.ID || key.Target != q.Ref.Name {
+		if key.Source != s.Source.ID || key.Package != p.ID || key.Instance != q.Ref.Name || (q.Ref.InstanceID != "" && key.InstanceID != q.Ref.InstanceID) {
 			return out, invalid(errors.New("observed runtime no longer matches the selected Pack Capability Instance"))
 		}
-		pr = config.Instance{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: key.Target}, Raw: map[string]any{}}
+		pr = config.Instance{Ref: config.InstanceRef{PackID: key.Source, CapabilityID: key.Package, Name: key.Instance, InstanceID: key.InstanceID}, Raw: map[string]any{}}
 	}
 	if !q.InstallOnly {
 		if err := s.rejectForeignRuntimeMutation(ctx, key); err != nil {
@@ -1347,7 +1381,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		}
 	} else {
 		values = map[string]any{}
-		observedKey, live, found, observeErr := s.observedForeignParent(ctx, key.Source, key.Package, key.Target, key.Environment)
+		observedKey, live, found, observeErr := s.observedForeignParent(ctx, key.Source, key.Package, key.Instance, key.InstanceID)
 		if observeErr != nil {
 			return out, observeErr
 		}
@@ -1357,7 +1391,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		for name, expected := range q.observedForeign.Runtimes {
 			matched := false
 			for _, current := range live {
-				if current.Key == expected.Key && current.ID == expected.ID && current.URL == expected.URL && current.RegistrationName == expected.RegistrationName {
+				if current.Key == expected.Key && current.ID == expected.ID && current.URL == expected.URL && current.RegistrationName == expected.RegistrationName && current.RuntimeShared {
 					matched = true
 					break
 				}
@@ -1399,7 +1433,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		if q.observedForeign != nil {
 			break
 		}
-		if r.Key == key && r.Selection != nil {
+		if r.Key == key.Parent() && r.Selection != nil {
 			if ids == nil {
 				defaultSelection = r.Selection.DefaultSelection
 				if !defaultSelection {
@@ -1719,7 +1753,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			if e := s.saveAnswersWithActiveGroups(key, p, values, q.SkillsOnly, q.ResetInputs, activeGroups, q.SharedApprovals, q.Inputs); e != nil {
 				return errors.Join(e, s.restoreVaultBindings(bindingSnapshot))
 			}
-			if e := s.Store.RecordInstance(state.ProfileRecord{Key: key, Name: pr.Ref.Name, Local: local, Selection: &state.ProfileSelection{ItemIDs: selected, DestinationIDs: destIDs, DefaultSelection: defaultSelection}}); e != nil {
+			if e := s.recordInstanceSelection(key, local, selected, destIDs, defaultSelection); e != nil {
 				bindingsErr := s.restoreVaultBindings(bindingSnapshot)
 				answersErr := s.saveScopedAnswers(p, key, previousAnswers, previousGroups)
 				secretsErr := s.restoreSecretInputs(key, p, previousSecrets)
@@ -1740,7 +1774,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			return out, errors.Join(fmt.Errorf("running Vault access could not be updated; shared access changes were not saved: %w", err), restoreErr)
 		}
 	} else if q.observedForeign == nil {
-		if err = s.Store.RecordInstance(state.ProfileRecord{Key: key, Name: pr.Ref.Name, Local: local, Selection: &state.ProfileSelection{ItemIDs: selected, DestinationIDs: destIDs, DefaultSelection: defaultSelection}}); err != nil {
+		if err = s.recordInstanceSelection(key, local, selected, destIDs, defaultSelection); err != nil {
 			return out, err
 		}
 	}
@@ -1770,7 +1804,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		if q.GeneratedSkill == "" || q.GeneratedSkill == skill.Name {
 			skillRenderer.Generated = q.Generated
 		}
-		stage, e := skillRenderer.StageSkill(ctx, p, skill, values, pr, s.Store.GeneratedDir(key))
+		stage, e := skillRenderer.StageSkill(ctx, p, skill, values, pr, s.Store.GeneratedDir(key.Parent()))
 		if e != nil {
 			return out, e
 		}
@@ -1793,7 +1827,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 	}
 	for _, plugin := range p.Plugins {
 		if !q.Uninstall && plugins[plugin.Name] {
-			stage, e := render.StagePlugin(ctx, p, plugin, s.Store.GeneratedDir(key))
+			stage, e := render.StagePlugin(ctx, p, plugin, s.Store.GeneratedDir(key.Parent()))
 			if e != nil {
 				return out, e
 			}
@@ -1907,7 +1941,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 				if needsOwnedInstance && containerAuthentication {
 					out.Step = "start"
 					reportOperationStep(ctx, out.Step)
-					instance, err = s.startConfigurationProfile(ctx, cp, pr, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
+					instance, err = s.startConfigurationProfile(ctx, cp, pr, key, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
 					if err != nil {
 						var authFailure authenticationRequiredFailure
 						if definition.HealthPath == "" && errors.As(err, &authFailure) {
@@ -1987,7 +2021,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 				if needsOwnedInstance && !containerAuthentication {
 					out.Step = "start"
 					reportOperationStep(ctx, out.Step)
-					instance, startErr := s.startConfigurationProfile(ctx, cp, pr, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
+					instance, startErr := s.startConfigurationProfile(ctx, cp, pr, key, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
 					if startErr != nil {
 						var authFailure authenticationRequiredFailure
 						if definition.HealthPath == "" && errors.As(startErr, &authFailure) {
@@ -2079,9 +2113,6 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			continue
 		}
 		belongs := sameCapabilityKey(row.Key, key)
-		if p.InstanceMapping() == "shared" && row.Key.SharedInstance && row.Key.Source == key.Source && row.Key.Package == key.Package {
-			belongs = true
-		}
 		if !belongs || row.Component == "runtime" {
 			continue
 		}
@@ -2092,7 +2123,11 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		case "mcp":
 			found := false
 			for _, d := range p.MCPDefinitions() {
-				if mcps[d.Name] && mcpDefinitionKey(key, p, d) == row.Key {
+				child := mcpDefinitionKey(key, p, d)
+				if q.observedForeign != nil {
+					child = q.observedForeign.Runtimes[d.Name].Key
+				}
+				if mcps[d.Name] && child == row.Key {
 					found = true
 				}
 			}
@@ -2108,7 +2143,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 		case "plugin-marketplace":
 			found := false
 			for _, d := range p.Plugins {
-				if plugins[d.Name] && row.ReleaseID == "aact-"+key.ID()[:12]+"-"+d.Name {
+				if plugins[d.Name] && strings.HasPrefix(row.ReleaseID, "aact-") && strings.HasSuffix(row.ReleaseID, "-"+d.Name) {
 					found = true
 				}
 			}
@@ -2138,7 +2173,7 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			}
 			out.Step = "skill"
 			reportOperationStep(ctx, out.Step)
-			row, e := a.(agents.SkillManager).InstallSkill(ctx, scope, agents.SkillRequest{Key: key, Package: p, Skill: skill, StagedDir: stages[skill.Name], VerifiedForeignSkill: foreignSkillProofs[id]})
+			row, e := a.(agents.SkillManager).InstallSkill(ctx, scope, agents.SkillRequest{Key: key.Parent(), Package: p, Skill: skill, StagedDir: stages[skill.Name], VerifiedForeignSkill: foreignSkillProofs[id]})
 			if e != nil {
 				return out, e
 			}
@@ -2164,9 +2199,10 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 				if !exists {
 					return out, invalid(fmt.Errorf("observed Docker runtime for MCP %q is unavailable; refresh before installing agent bindings", d.Name))
 				}
+				child = runtime.Key
 				name = runtime.RegistrationName
 			} else {
-				name, e = declaredRegistrationName(d, child, values)
+				name, e = s.declaredRegistrationName(d, child, values)
 				if e != nil {
 					return out, invalid(e)
 				}
@@ -2219,17 +2255,20 @@ func (s *Service) ApplyInstance(ctx context.Context, q InstanceRequest) (out vie
 			reportOperationStep(ctx, out.Step)
 			marketplaceConfigured := false
 			var existingPlugin *state.Installation
+			var existingMarketplace *state.Installation
 			for _, existing := range old {
-				if existing.Key == key && existing.AgentID == id && existing.Component == "plugin-marketplace" && existing.ReleaseID == "aact-"+key.ID()[:12]+"-"+plugin.Name {
+				if existing.Key == key.Parent() && existing.AgentID == id && existing.Component == "plugin-marketplace" && strings.HasPrefix(existing.ReleaseID, "aact-") && strings.HasSuffix(existing.ReleaseID, "-"+plugin.Name) {
 					marketplaceConfigured = true
+					copy := existing
+					existingMarketplace = &copy
 				}
-				if existing.Key == key && existing.AgentID == id && existing.Component == "plugin" && strings.HasPrefix(existing.ReleaseID, plugin.Name+"@") {
+				if existing.Key == key.Parent() && existing.AgentID == id && existing.Component == "plugin" && strings.HasPrefix(existing.ReleaseID, plugin.Name+"@") {
 					copy := existing
 					existingPlugin = &copy
 					marketplaceConfigured = true
 				}
 			}
-			pluginResult, e := a.(agents.PluginManager).InstallPlugin(ctx, scope, agents.PluginRequest{Key: key, Plugin: plugin, StagedDir: pluginStages[plugin.Name], MarketplaceConfigured: marketplaceConfigured, Existing: existingPlugin})
+			pluginResult, e := a.(agents.PluginManager).InstallPlugin(ctx, scope, agents.PluginRequest{Key: key.Parent(), Plugin: plugin, StagedDir: pluginStages[plugin.Name], MarketplaceConfigured: marketplaceConfigured, Existing: existingPlugin, ExistingMarketplace: existingMarketplace})
 			for _, removed := range pluginResult.Removed {
 				out.Changes = append(out.Changes, removed)
 				if removeErr := s.removeRegistration(removed); removeErr != nil {
@@ -2339,8 +2378,20 @@ func (s *Service) RemoveInstance(ctx context.Context, q InstanceRequest) (out vi
 			break
 		}
 	}
+	// Removing a target of a shared instance leaves its other targets and
+	// the common instance registrations and runtime intact.
+	sharedTarget := p.InstanceMapping() == "shared" && key.Target != ""
+	keys := map[state.Key]bool{key: true}
+	if !sharedTarget {
+		keys[key.Parent()] = true
+		for _, row := range rows {
+			if sameCapabilityKey(row.Key, key) {
+				keys[row.Key] = true
+			}
+		}
+	}
 	for _, row := range rows {
-		if !sameCapabilityKey(row.Key, key) || (q.DestinationIDs != nil && !slices.Contains(q.DestinationIDs, row.AgentID)) {
+		if !keys[row.Key] || (q.DestinationIDs != nil && !slices.Contains(q.DestinationIDs, row.AgentID)) {
 			continue
 		}
 		if row.Component == "runtime" {
@@ -2354,7 +2405,7 @@ func (s *Service) RemoveInstance(ctx context.Context, q InstanceRequest) (out vi
 	}
 	if q.DestinationIDs == nil {
 		for _, row := range rows {
-			if row.Component == "runtime" && sameCapabilityKey(row.Key, key) && !row.ExternalRegistration {
+			if row.Component == "runtime" && keys[row.Key] && !row.ExternalRegistration {
 				out.Step = "stop"
 				if err = s.Options.Runtime.Stop(ctx, row.Key); err != nil {
 					return out, err
@@ -2368,9 +2419,11 @@ func (s *Service) RemoveInstance(ctx context.Context, q InstanceRequest) (out vi
 			return out, err
 		}
 	}
-	if err = s.Store.ForgetInstanceState(key); err != nil {
-		out.Errors = append(out.Errors, err.Error())
-		return out, err
+	for child := range keys {
+		if err = s.Store.ForgetInstanceState(child); err != nil {
+			out.Errors = append(out.Errors, err.Error())
+			return out, err
+		}
 	}
 	out.Step = "complete"
 	return out, nil
@@ -2447,8 +2500,12 @@ func (s *Service) ResetInstanceToPreset(ctx context.Context, q InstanceRequest) 
 	var runtimes []mcp.Instance
 	observedRuntimes := false
 	keys := map[state.Key]bool{key: true}
+	sharedTarget := p.InstanceMapping() == "shared" && key.Target != ""
+	if !sharedTarget {
+		keys[key.Parent()] = true
+	}
 	for _, row := range rows {
-		if !sameCapabilityKey(row.Key, key) {
+		if !sameCapabilityKey(row.Key, key) || (sharedTarget && row.Key.Target != key.Target) {
 			continue
 		}
 		keys[row.Key] = true
@@ -2593,7 +2650,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 		browserSelected := definition.BrowserController != nil && len(definition.BrowserController.When) > 0 && catalog.InputVisible(catalog.Input{VisibleWhen: definition.BrowserController.When}, values)
 		browserAuthenticate := action == "authenticate" && browserSelected
 		if action == "start" || browserAuthenticate {
-			instance, e := s.startConfigurationProfile(ctx, cp, pr, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
+			instance, e := s.startConfigurationProfile(ctx, cp, pr, key, child, values, q.Interactive, profileStartOptions{deferProtocolHealth: definition.HealthPath != ""})
 			if e != nil {
 				return out, e
 			}
@@ -2659,7 +2716,7 @@ func (s *Service) RunInstanceMCP(ctx context.Context, action string, q InstanceR
 			var startErr error
 			actionCommand, _ := mcp.ResolveActionCommand(definition, action, "")
 			if action == "authenticate" && actionCommand.Target == "container" {
-				instance, startErr = s.startConfigurationProfile(ctx, cp, pr, child, values, q.Interactive, profileStartOptions{skipProtocolHealthForExisting: definition.HealthPath != ""})
+				instance, startErr = s.startConfigurationProfile(ctx, cp, pr, key, child, values, q.Interactive, profileStartOptions{skipProtocolHealthForExisting: definition.HealthPath != ""})
 				if startErr != nil {
 					return out, startErr
 				}
@@ -2697,7 +2754,7 @@ func profileManagedRows(rows []state.Installation, key state.Key, id string) []s
 	}
 	return result
 }
-func observedSelectionComplete(p catalog.Package, ids []string, values map[string]any, key state.Key, o agents.Observation) bool {
+func (s *Service) observedSelectionComplete(p catalog.Package, ids []string, values map[string]any, key state.Key, o agents.Observation) bool {
 	items, _, err := componentSelection(p, values, ids, false)
 	if err != nil || len(items) == 0 {
 		return false
@@ -2719,7 +2776,7 @@ func observedSelectionComplete(p catalog.Package, ids []string, values map[strin
 		for _, name := range item.MCPs {
 			for _, d := range p.MCPDefinitions() {
 				if d.Name == name {
-					registration, e := declaredRegistrationName(d, mcpDefinitionKey(key, p, d), values)
+					registration, e := s.declaredRegistrationName(d, mcpDefinitionKey(key, p, d), values)
 					if e != nil || !installed("mcp", registration) {
 						return false
 					}

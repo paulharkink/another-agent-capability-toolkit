@@ -30,8 +30,12 @@ func TestMissingSharedSkillCanBeReinstalledWithDifferentContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	installer := install.NewSkills(store)
-	oldKey := state.Key{Source: "pack", Package: "example", Target: "old"}
-	newKey := state.Key{Source: "pack", Package: "example", Target: "new"}
+	owner, err := store.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := state.NewInstanceKey(owner, "pack", "example", "old")
+	newKey := state.NewInstanceKey(owner, "pack", "example", "new")
 	if err := installer.Install(ctx, pkg, dest, oldKey, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +85,12 @@ func TestMissingSkillRecoveryDefersRetiringOldContentUntilRecorded(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	oldKey := state.Key{Source: "pack", Package: "example", Target: "old"}
-	newKey := state.Key{Source: "pack", Package: "example", Target: "new"}
+	owner, err := store.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := state.NewInstanceKey(owner, "pack", "example", "old")
+	newKey := state.NewInstanceKey(owner, "pack", "example", "new")
 	installer := install.NewSkills(store)
 	if err := installer.Install(ctx, pkg, dest, oldKey, old); err != nil {
 		t.Fatal(err)

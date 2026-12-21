@@ -36,7 +36,7 @@ func (m *Model) openProfileLogs(p InstanceRow) tea.Cmd {
 		if p.Instance.RuntimeStatus != "running" {
 			label := p.Name
 			if label == "" {
-				label = p.Key.Package + " / " + p.Key.Target
+				label = p.Key.Package + " / " + p.Key.Instance
 			}
 			message := "No MCP container has been created for this target. Configure this target, then use Start from its workspace before opening logs."
 			if p.Instance.RuntimeStatus == "missing" || p.Instance.RuntimeStatus == "exited" {
@@ -53,7 +53,7 @@ func (m *Model) openProfileLogs(p InstanceRow) tea.Cmd {
 	key := p.Key
 	label := p.Name
 	if label == "" {
-		label = p.Key.Package + " / " + p.Key.Target
+		label = p.Key.Package + " / " + p.Key.Instance
 	}
 	m.logSession++
 	m.logProfile = key
@@ -79,7 +79,7 @@ func (m *Model) fetchLogs(_ uint64) tea.Cmd {
 		if logs, ok := backend.(profileLogsBackend); ok {
 			content, err = logs.UIProfileLogs(ctx, key)
 		} else {
-			content, err = backend.UIRun(ctx, "logs", key.Source, key.Package, key.MCPDefinition, "", key.Environment, key.Target)
+			content, err = backend.UIRun(ctx, "logs", key.Source, key.Package, key.MCPDefinition, "", "", firstNonempty(key.Target, key.Instance))
 		}
 		return logsMsg{label: label, content: content, err: err, session: session}
 	}

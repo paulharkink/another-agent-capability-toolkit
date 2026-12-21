@@ -19,11 +19,15 @@ import (
 
 func TestDetachedVaultHTTPScopesAndPersistsContainerRevocation(t *testing.T) {
 	const password = "isolated-public-vault-api-password"
-	keyA := state.Key{Source: "public-test", Package: "vault-api", Target: "namespace-a"}
-	keyB := state.Key{Source: "public-test", Package: "vault-api", Target: "namespace-b"}
+	root := t.TempDir()
+	database, err := state.Open(root)
+	if err != nil {
+		t.Fatalf("open isolated public state store: %v", err)
+	}
+	keyA := nativeVaultTargetKey(t, database, "public-test", "vault-api", "namespace-a")
+	keyB := nativeVaultTargetKey(t, database, "public-test", "vault-api", "namespace-b")
 	namespaceA := keyA.ID()
 	namespaceB := keyB.ID()
-	root := t.TempDir()
 	vaultPath := filepath.Join(root, "credentials.kdbx")
 	store, err := vault.Open(vaultPath, []byte(password))
 	if err != nil {
@@ -36,10 +40,6 @@ func TestDetachedVaultHTTPScopesAndPersistsContainerRevocation(t *testing.T) {
 		if err := store.Put(value.namespace, value.name, []byte(value.secret)); err != nil {
 			t.Fatalf("seed isolated Vault: %v", err)
 		}
-	}
-	database, err := state.Open(root)
-	if err != nil {
-		t.Fatalf("open isolated public state store: %v", err)
 	}
 	database.SetSecretBackend(store)
 	if err := database.SaveSecretInputs(keyA, map[string]any{

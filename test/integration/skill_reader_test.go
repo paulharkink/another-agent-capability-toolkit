@@ -114,7 +114,7 @@ func TestSkillReaderUsesSavedArtifactWithoutAgentOrRescan(t *testing.T) {
 	if len(runtime.specs) != 1 {
 		t.Fatalf("saving restarted runtime: %d", len(runtime.specs))
 	}
-	legacyKey := state.Key{Source: "fixture", Package: "producer", Target: "older"}
+	legacyKey := fixtureTargetKey(t, store, "fixture", "producer", "older")
 	if err := store.RecordInstance(state.InstanceRecord{Key: legacyKey, Name: "older", Local: true}); err != nil {
 		t.Fatal(err)
 	}

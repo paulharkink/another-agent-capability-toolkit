@@ -187,13 +187,6 @@ func (s *Service) packageByID(id string) (catalog.Package, error) {
 	}
 	return catalog.Package{}, invalid(fmt.Errorf("unknown package %q", id))
 }
-func (s *Service) key(p, env, target string) state.Key {
-	if target == "" {
-		target = "default"
-	}
-	return state.Key{Source: s.Source.ID, Package: p, Environment: env, Target: target}
-}
-
 func packageMCPProfiles(p catalog.Package, values map[string]any) []catalog.MCP {
 	profiles := p.MCPProfiles()
 	enabled := make([]catalog.MCP, 0, len(profiles))
@@ -210,7 +203,7 @@ func packageMCPProfiles(p catalog.Package, values map[string]any) []catalog.MCP 
 }
 
 func sameCapabilityKey(a, b state.Key) bool {
-	return a.Source == b.Source && a.Package == b.Package && a.Environment == b.Environment && a.Target == b.Target
+	return a.InstanceID != "" && a.InstanceID == b.InstanceID
 }
 
 const foreignRuntimeManagementReason = "This Capability Instance is managed by another AACT installation; change its inputs and runtime there."
@@ -244,10 +237,7 @@ func (s *Service) rejectForeignRuntimeMutation(ctx context.Context, key state.Ke
 }
 
 func runtimeChildName(key state.Key) string {
-	if key.MCPDefinition != "" {
-		return key.MCPDefinition
-	}
-	return key.MCP
+	return key.MCPDefinition
 }
 
 func skillInstallInputs(p catalog.Package, skillsOnly bool) []catalog.Input {
@@ -422,23 +412,19 @@ func hasSubmittedAuthentication(s *Service, p catalog.Package, k state.Key, subm
 	}
 	return false
 }
-func registrationName(k state.Key) string {
+func (s *Service) registrationName(k state.Key) string {
 	parts := []string{k.Package}
-	if k.Environment != "" {
-		parts = append(parts, k.Environment)
+	p, _ := s.packageByID(k.Package)
+	if k.Instance != "" && k.Instance != "default" && (p.InstanceMapping() != "shared" || k.Instance != k.Package) {
+		parts = append(parts, k.Instance)
 	}
-	if k.Target != "" && k.Target != "default" {
-		parts = append(parts, k.Target)
-	}
-	if k.MCPDefinition != "" {
+	if len(p.MCPs) > 0 && k.MCPDefinition != "" {
 		parts = append(parts, k.MCPDefinition)
-	} else if k.MCP != "" {
-		parts = append(parts, k.MCP)
 	}
 	return strings.Join(parts, "-")
 }
 
-func declaredRegistrationName(definition catalog.MCP, key state.Key, inputs map[string]any) (string, error) {
+func (s *Service) declaredRegistrationName(definition catalog.MCP, key state.Key, inputs map[string]any) (string, error) {
 	name := ""
 	if definition.RegistrationNameInput != "" {
 		value, ok := inputs[definition.RegistrationNameInput]
@@ -451,7 +437,7 @@ func declaredRegistrationName(definition catalog.MCP, key state.Key, inputs map[
 			return "", fmt.Errorf("MCP %s registration name input %q must be a string", definition.Name, definition.RegistrationNameInput)
 		}
 	} else {
-		name = registrationName(key)
+		name = s.registrationName(key)
 	}
 	if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, "\r\n\x00") {
 		return "", fmt.Errorf("MCP %s registration name %q is invalid", definition.Name, name)
@@ -460,20 +446,14 @@ func declaredRegistrationName(definition catalog.MCP, key state.Key, inputs map[
 }
 
 func operationTarget(k state.Key) string {
-	target := k.Target
-	if target == "" {
-		target = "default"
-	}
 	identity := k.Source + "/" + k.Package
 	if k.MCPDefinition != "" {
 		identity += " MCP definition " + k.MCPDefinition
-	} else if k.MCP != "" {
-		identity += " MCP " + k.MCP
 	}
-	if k.Environment != "" {
-		return identity + " — " + k.Environment + "/" + target
+	if k.Target != "" && k.Target != k.Instance {
+		return identity + " — " + k.Instance + "/" + k.Target
 	}
-	return identity + " — " + target
+	return identity + " — " + k.Instance
 }
 
 func (s *Service) ownedEnvironment(e agents.Environment, rows []state.Installation) agents.Environment {
@@ -503,7 +483,7 @@ func (s *Service) validateRegistrationNames(p catalog.Package, definitions []cat
 	used := map[string]string{}
 	for _, definition := range definitions {
 		child := mcpDefinitionKey(key, p, definition)
-		name, err := declaredRegistrationName(definition, child, values)
+		name, err := s.declaredRegistrationName(definition, child, values)
 		if err != nil {
 			return err
 		}
@@ -519,7 +499,7 @@ func (s *Service) validateRegistrationNames(p catalog.Package, definitions []cat
 	for _, env := range destinations {
 		for _, definition := range definitions {
 			child := mcpDefinitionKey(key, p, definition)
-			name, _ := declaredRegistrationName(definition, child, values)
+			name, _ := s.declaredRegistrationName(definition, child, values)
 			for _, row := range rows {
 				if row.Component != "mcp" || row.AgentID != env.ID || filepath.Clean(row.Destination) != filepath.Clean(env.ConfigPath) || row.RegistrationName != name {
 					continue
@@ -546,11 +526,8 @@ type profileStartOptions struct {
 	skipProtocolHealthForExisting bool
 }
 
-func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Package, profile config.Instance, k state.Key, values map[string]any, interactive bool, options ...profileStartOptions) (mcp.Instance, error) {
-	parentKey, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
-	if err != nil {
-		return mcp.Instance{}, err
-	}
+func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Package, profile config.Instance, parentKey, k state.Key, values map[string]any, interactive bool, options ...profileStartOptions) (mcp.Instance, error) {
+	var err error
 	if err := s.ensurePrivateVaultBindings(parentKey, p); err != nil {
 		return mcp.Instance{}, err
 	}
@@ -570,17 +547,13 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 				return mcp.Instance{}, invalid(err)
 			}
 			if token != "" {
-				parentKey, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
-				if err != nil {
-					return mcp.Instance{}, err
-				}
 				if err := s.Store.SaveSecretInputs(parentKey, map[string]any{secretName: token}, nil); err != nil {
 					return mcp.Instance{}, err
 				}
 			}
 		}
 	}
-	resolvedRegistrationName, nameErr := declaredRegistrationName(*p.MCP, k, values)
+	resolvedRegistrationName, nameErr := s.declaredRegistrationName(*p.MCP, k, values)
 	if nameErr != nil {
 		return mcp.Instance{}, invalid(nameErr)
 	}
@@ -645,10 +618,6 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		}
 	}
 	if len(vaultInputs) > 0 {
-		parentKey, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
-		if err != nil {
-			return mcp.Instance{}, err
-		}
 		spec.VaultNamespaceID = parentKey.ID()
 		spec.VaultHandoffEnabled = true
 		spec.VaultSecretInputs = vaultInputs
@@ -764,10 +733,6 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 		applyDeclaredRuntimeHosts()
 	}
 	if p.MCP.BrowserController != nil && catalog.InputVisible(catalog.Input{VisibleWhen: p.MCP.BrowserController.When}, values) {
-		parentKey, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
-		if err != nil {
-			return mcp.Instance{}, err
-		}
 		spec.BrowserVaultKey = &parentKey
 		profileVolume := "aact-browser-" + parentKey.ID()[:24]
 		if inputName := p.MCP.BrowserController.ProfileVolumeInput; inputName != "" {
@@ -812,12 +777,8 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 	}
 	spec.Mounts = append(spec.Mounts, stateMount)
 	if p.ID == "cluster-inspector" {
-		key, err := s.Store.ResolveInstanceKey(profile.Ref.PackID, p.ID, profile.Ref.Name)
-		if err != nil {
-			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
-		}
-		spec.VaultNamespaceID, spec.VaultHandoffEnabled = key.ID(), true
-		spec.VaultEntryPaths, spec.VaultInputPaths, err = s.clusterInspectorVaultAccess(key)
+		spec.VaultNamespaceID, spec.VaultHandoffEnabled = parentKey.ID(), true
+		spec.VaultEntryPaths, spec.VaultInputPaths, err = s.clusterInspectorVaultAccess(parentKey)
 		if err != nil {
 			return mcp.Instance{}, operationFailure{step: "resolve Cluster Inspector vault scope", err: err}
 		}
@@ -884,6 +845,10 @@ func (s *Service) startConfigurationProfile(ctx context.Context, p catalog.Packa
 	}
 	if id, ok := ctx.Value(upgradeReplacementKey{}).(string); ok {
 		spec.ReplaceRunningID = id
+	}
+	spec.RuntimeShared, err = s.Store.RuntimeSharing(k)
+	if err != nil {
+		return mcp.Instance{}, operationFailure{step: "read runtime sharing policy", err: err}
 	}
 	instance, err := s.Options.Runtime.Start(ctx, k, spec)
 	if errors.Is(err, mcp.ErrRunningWithDifferentSettings) {

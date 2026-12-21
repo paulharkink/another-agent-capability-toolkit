@@ -92,26 +92,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	instances, err := database.Instances()
+	previousKeys, legacy, err := database.LegacyVaultMigrationKeys()
 	if err != nil {
 		return err
 	}
-	installations, err := database.Installations()
-	if err != nil {
-		return err
-	}
-	keys := map[state.Key]bool{}
-	for _, record := range instances {
-		keys[record.Key] = true
-	}
-	for _, record := range installations {
-		key := record.Key
-		key.MCP = ""
-		key.MCPDefinition = ""
+	keys := map[state.LegacyIdentityKey]bool{}
+	for _, key := range previousKeys {
 		keys[key] = true
 	}
-	if err := addPackPresetKeys(*root, keys); err != nil {
-		return err
+	if legacy {
+		if err := addPackPresetKeys(*root, keys); err != nil {
+			return err
+		}
 	}
 	known := map[string]bool{}
 	knownKubeconfigs := map[string]bool{}
@@ -130,7 +122,7 @@ func run() error {
 		return err
 	}
 	type migrationItem struct {
-		key                   state.Key
+		key                   state.LegacyIdentityKey
 		path                  []string
 		legacyFile            string
 		encoded, plaintext    []byte
@@ -140,11 +132,11 @@ func run() error {
 	}
 	var plan []migrationItem
 	type kubeconfigItem struct {
-		key   state.Key
+		key   state.LegacyIdentityKey
 		value string
 	}
 	var kubeconfigs []kubeconfigItem
-	destinations := map[string]state.Key{}
+	destinations := map[string]state.LegacyIdentityKey{}
 	for key := range keys {
 		if key.Package == "" || key.Target == "" || key.SharedInstance {
 			continue
@@ -166,7 +158,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		legacyFile := filepath.Join(database.AuthDir(key), "aact-private-inputs.json")
+		authDir, err := database.LegacyVaultMigrationAuthDir(key)
+		if err != nil {
+			return err
+		}
+		legacyFile := filepath.Join(authDir, "aact-private-inputs.json")
 		plaintext, err := os.ReadFile(legacyFile)
 		plaintextFound := err == nil
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -228,7 +224,7 @@ func run() error {
 				return fmt.Errorf("invalid old input for %s/%s/%s", item.key.Package, item.key.Target, name)
 			}
 		}
-		bindings, err := database.VaultInputBindings(item.key)
+		bindings, err := database.LegacyVaultMigrationBindings(item.key)
 		if err != nil {
 			return err
 		}
@@ -298,7 +294,7 @@ func run() error {
 				return fmt.Errorf("cannot verify migrated field %s/%s/%s", item.key.Package, item.key.Target, name)
 			}
 		}
-		if err := database.SaveVaultInputBindings(item.key, item.bindings); err != nil {
+		if err := database.SaveLegacyVaultMigrationBindings(item.key, item.bindings); err != nil {
 			return err
 		}
 		if item.found {
@@ -382,7 +378,7 @@ func rejectUnmappedPlaintextRecords(root string, known map[string]bool) error {
 	return nil
 }
 
-func addPackPresetKeys(root string, keys map[state.Key]bool) error {
+func addPackPresetKeys(root string, keys map[state.LegacyIdentityKey]bool) error {
 	data, err := os.ReadFile(filepath.Join(root, "manager", "sources.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -416,7 +412,7 @@ func addPackPresetKeys(root string, keys map[state.Key]bool) error {
 				return err
 			}
 			for _, instance := range instances {
-				keys[state.Key{Source: pack.ID, Package: capability.ID, Target: instance.Ref.Name}] = true
+				keys[state.LegacyIdentityKey{Source: pack.ID, Package: capability.ID, Target: instance.Ref.Name}] = true
 			}
 		}
 	}

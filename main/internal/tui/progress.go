@@ -222,10 +222,7 @@ func operationEffectText(effect state.Installation) string {
 	if effect.Component != "" {
 		parts = append(parts, effect.Component)
 	}
-	componentName := effect.Key.MCP
-	if componentName == "" {
-		componentName = effect.Key.MCPDefinition
-	}
+	componentName := effect.Key.MCPDefinition
 	if componentName == "" && effect.Component == "skill" && effect.Destination != "" {
 		componentName = filepath.Base(effect.Destination)
 	}

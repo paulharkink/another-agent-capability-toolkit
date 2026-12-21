@@ -19,7 +19,8 @@ func TestClusterInspectorCredentialRefreshPreservesManagedTargetFields(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "cluster-inspector", Target: "ota"}
+	key := state.NewInstanceKey("fixture-owner", "fixture", "cluster-inspector", "ota")
+	key.Target, key.MCPDefinition = "ota", "cluster-inspector"
 	namespace := key.ID()
 	managed := []byte(`{"mode":"token","kubeconfig":{"clusters":[{"name":"cluster","cluster":{"server":"https://synthetic.test"}}],"users":[{"name":"account","user":{"token":"old-fixture-token"}}]}}`)
 	otherTarget := []byte(`{"mode":"token","kubeconfig":{"clusters":[{"name":"other","cluster":{"server":"https://other.test"}}],"users":[{"name":"account","user":{"token":"other-token"}}]}}`)
@@ -89,7 +90,8 @@ func TestClusterInspectorOpenShiftRefreshRequiresApprovedPassword(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture", Package: "cluster-inspector", Target: "ocp"}
+	key := state.NewInstanceKey("fixture-owner", "fixture", "cluster-inspector", "ocp")
+	key.Target, key.MCPDefinition = "ocp", "cluster-inspector"
 	namespace := key.ID()
 	entry := vault.ClusterInspectorCredentialEntry("ocp")
 	previous := `{"mode":"openshift","kubeconfig":{"clusters":[{"name":"cluster","cluster":{"server":"https://synthetic.test"}}],"users":[{"name":"account","user":{"token":"old-token"}}]}}`

@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -35,22 +36,11 @@ func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "fixture-source", Package: "fixture-pack", Target: "fixture-instance"}
-	installation := state.Installation{
-		Key:         key,
-		AgentID:     "fixture-agent",
-		Component:   "mcp",
-		Destination: "fixture destination",
-		Mode:        "managed",
-	}
-	if err := legacyStore.Record(installation); err != nil {
-		t.Fatal(err)
-	}
-	if err := legacyStore.SaveAnswers(key, map[string]any{"region": "eu-test"}); err != nil {
-		t.Fatal(err)
-	}
+	oldKey := state.LegacyIdentityKey{Source: "fixture-source", Package: "fixture-pack", Target: "fixture-instance"}
+	identityMigrationLedger(t, legacyStore, "installations", []map[string]any{{"key": oldKey, "agent_id": "fixture-agent", "component": "mcp", "destination": "fixture destination", "mode": "managed"}})
+	identityMigrationAnswer(t, legacyStore, oldKey, map[string]any{"version": 1, "values": map[string]any{"region": "eu-test"}})
 	legacyAuth := filepath.Join(legacyRoot, "profiles", "shared-auth")
-	if err := legacyStore.AdoptAuth(key, legacyAuth); err != nil {
+	if err := state.WriteJSON(filepath.Join(legacyRoot, "manager", "auth-aliases.json"), map[string]string{oldKey.ID(): legacyAuth}); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.WriteJSON(filepath.Join(legacyAuth, "aact-private-inputs.json"), map[string]any{"version": 1, "values": map[string]any{"fixture_token": "synthetic-migration-secret"}}); err != nil {
@@ -68,17 +58,9 @@ func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 	if err != nil || migratedID != installationID {
 		t.Fatalf("installation ID after migration=%q, err=%v; want %q", migratedID, err, installationID)
 	}
-	rows, err := migratedStore.Installations()
-	if err != nil || !reflect.DeepEqual(rows, []state.Installation{installation}) {
-		t.Fatalf("installations after migration=%#v, err=%v", rows, err)
-	}
-	answers, err := migratedStore.Answers(key)
-	if err != nil || answers["region"] != "eu-test" {
-		t.Fatalf("answers after migration=%#v, err=%v", answers, err)
-	}
 	newAuth := filepath.Join(newRoot, "profiles", "shared-auth")
-	if got := migratedStore.AuthDir(key); got != newAuth {
-		t.Fatalf("auth directory after migration=%q, want %q", got, newAuth)
+	if got, err := migratedStore.LegacyVaultMigrationAuthDir(oldKey); err != nil || got != newAuth {
+		t.Fatalf("auth directory after migration=%q, want %q (%v)", got, newAuth, err)
 	}
 	if _, err := os.Stat(legacyRoot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy state root remains after migration: %v", err)
@@ -99,6 +81,25 @@ func TestDefaultRootMigrationPreservesStateAndSecretInputs(t *testing.T) {
 	command.Stdin = strings.NewReader("isolated-migration-password\n")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("migrate legacy private inputs: %v: %s", err, output)
+	}
+	if err := migratedStore.MigrateIdentities(context.Background(), nil, state.IdentityMigrationCapability{Source: oldKey.Source, Package: oldKey.Package, MCPDefinitions: []string{"fixture"}}); err != nil {
+		t.Fatal(err)
+	}
+	key := state.NewInstanceKey(installationID, oldKey.Source, oldKey.Package, oldKey.Target)
+	key.Target = oldKey.Target
+	runtimeKey := key
+	runtimeKey.MCPDefinition = "fixture"
+	installation := state.Installation{Key: runtimeKey, AgentID: "fixture-agent", Component: "mcp", Destination: "fixture destination", Mode: "managed"}
+	rows, err := migratedStore.Installations()
+	if err != nil || !reflect.DeepEqual(rows, []state.Installation{installation}) {
+		t.Fatalf("installations after migration=%#v, err=%v", rows, err)
+	}
+	answers, err := migratedStore.Answers(key)
+	if err != nil || answers["region"] != "eu-test" {
+		t.Fatalf("answers after migration=%#v, err=%v", answers, err)
+	}
+	if got := migratedStore.AuthDir(runtimeKey); got != newAuth {
+		t.Fatalf("auth directory after identity migration=%q, want %q", got, newAuth)
 	}
 	secrets, err := migratedStore.SecretInputs(key)
 	if err != nil || secrets["fixture_token"] != "synthetic-migration-secret" {

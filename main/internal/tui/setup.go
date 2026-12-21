@@ -12,7 +12,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/catalog"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/forms"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/state"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
@@ -125,7 +124,7 @@ func (m *Model) openEmptySharedInstanceWorkspace(instance viewmodel.ManagedCapab
 		m.output = "Shared instance settings are unavailable."
 		return nil
 	}
-	ref := config.InstanceRef{PackID: instance.Key.Source, CapabilityID: instance.Key.Package, Name: instance.Name}
+	ref := instanceRefForKey(instance.Key)
 	m.workspace = &workspaceState{InstanceRef: ref, Key: instance.Key, Managed: &instance, Section: "Instance settings", SectionID: sectionInstanceSettingsID, InvokingView: m.view, InvokingSelection: m.workspaceInvokingSelection(), Active: true, Existing: true}
 	m.home.Modal = nil
 	m.busy, m.action = true, "load instance settings"
@@ -153,7 +152,13 @@ func (m *Model) openTargetWorkspace(request viewmodel.SetupRequest, selectedSect
 			}
 		}
 	}
-	key := state.Key{Source: request.Ref.PackID, Package: request.Ref.CapabilityID, Target: request.Ref.Name}
+	key := state.Key{Source: request.Ref.PackID, Package: request.Ref.CapabilityID, Instance: request.Ref.Name, InstanceID: request.Ref.InstanceID, Target: request.Ref.Name}
+	for _, candidate := range capabilityInstances(m.capabilityInstances[key.Package]) {
+		if candidate.Ref == request.Ref {
+			key = candidate.Key
+			break
+		}
+	}
 	priorDraft := map[string]any(nil)
 	if m.workspace != nil && m.workspace.Key == key {
 		priorDraft = m.workspace.cachedDraft()
@@ -259,8 +264,11 @@ func capabilityInstanceKey(instance viewmodel.CapabilityInstance) state.Key {
 	if key.Package == "" {
 		key.Package = instance.Ref.CapabilityID
 	}
-	if key.Target == "" {
-		key.Target = instance.Ref.Name
+	if key.InstanceID == "" {
+		key.InstanceID = instance.Ref.InstanceID
+	}
+	if key.Instance == "" {
+		key.Instance = instance.Ref.Name
 	}
 	return key
 }
@@ -300,6 +308,11 @@ func (m *Model) hasUnsavedSetupInputs() bool {
 		return true
 	}
 	values := m.form.Values()
+	if field := m.workspace.Preview.RuntimeSharingField; field != "" {
+		if current, ok := values[field].(bool); ok && current != m.workspace.Preview.RuntimeShared {
+			return true
+		}
+	}
 	for _, input := range m.workspace.Preview.Inputs {
 		if !input.Editable {
 			continue
@@ -379,7 +392,7 @@ func (m *Model) instanceForWorkspace(key state.Key) *viewmodel.Instance {
 				profile.RegisteredAgents = append([]string(nil), profile.RegisteredAgents...)
 				return &profile
 			}
-			if key.Environment == "" && profile.Key.Source == key.Source && profile.Key.Package == key.Package && profile.Key.Target == key.Target {
+			if key.InstanceID != "" && profile.Key.Parent() == key.Parent() {
 				copy := profile
 				copy.Key = key
 				projected = &copy
@@ -504,15 +517,12 @@ func (m *Model) achievedDestinationIDs(draft *setupRetryDraft, result *viewmodel
 	for _, id := range requested {
 		requestedIDs[id] = true
 	}
-	parent := draft.preview.Key
-	parent.MCP = ""
+	parent := draft.preview.Key.Parent()
 	for _, change := range result.Changes {
 		if change.Component != "skill" && change.Component != "mcp" {
 			continue
 		}
-		changeParent := change.Key
-		changeParent.MCP = ""
-		if !requestedIDs[change.AgentID] || changeParent.Source != parent.Source || changeParent.Package != parent.Package || changeParent.Environment != parent.Environment || changeParent.Target != parent.Target {
+		if !requestedIDs[change.AgentID] || change.Key.Parent() != parent {
 			continue
 		}
 		if completed[change.AgentID] == nil {
@@ -521,8 +531,8 @@ func (m *Model) achievedDestinationIDs(draft *setupRetryDraft, result *viewmodel
 		if change.Component == "skill" {
 			completed[change.AgentID]["skill"] = true
 		} else {
-			completed[change.AgentID]["mcp:"+change.Key.MCP] = true
-			if change.Key.MCP == "" && len(definitions) == 1 {
+			completed[change.AgentID]["mcp:"+change.Key.MCPDefinition] = true
+			if change.Key.MCPDefinition == "" && len(definitions) == 1 {
 				completed[change.AgentID]["mcp:"+definitions[0].Name] = true
 			}
 		}
@@ -624,6 +634,16 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 		defs = append(defs, def)
 	}
 	usedNames := map[string]bool{}
+	for _, input := range preview.Inputs {
+		usedNames[input.Definition.Name] = true
+	}
+	for _, capability := range m.catalog {
+		if capability.ID == preview.Key.Package && m.sourceLabels[capability.Dir] == preview.Key.Source {
+			for _, input := range capability.Inputs {
+				usedNames[input.Name] = true
+			}
+		}
+	}
 	for _, def := range fullDefs {
 		usedNames[def.Name] = true
 	}
@@ -651,6 +671,18 @@ func (m *Model) openSetupFormWithValues(preview viewmodel.SetupPreview, override
 			entry = entry[:n]
 		}
 		linked[entry] = append(linked[entry], name)
+	}
+	if preview.MCP && preview.InstanceOrigin != "observed" {
+		name := "__aact_runtime_shared"
+		for usedNames[name] || name == destinationField {
+			name = "_" + name
+		}
+		usedNames[name] = true
+		preview.RuntimeSharingField = name
+		sharing := catalog.Input{Name: name, Type: "boolean", Label: "Allow other AACT installations to use this instance", Scope: "instance", Hint: "Applied when the MCP container is started or replaced."}
+		fullDefs = append(fullDefs, sharing)
+		defs = append(defs, sharing)
+		values[name] = preview.RuntimeShared
 	}
 	choices := make([]catalog.Choice, 0, len(preview.Destinations))
 	selected := []string{}
@@ -865,7 +897,13 @@ func (m *Model) saveSetupInputs(values map[string]any, selectedAction ...string)
 	managed := m.workspace.Managed != nil
 	standaloneSection := strings.HasPrefix(m.form.SectionID(), "manifest-section:")
 	instanceSection := managed && m.form.SectionID() == sectionInstanceSettingsID
-	if managed && standaloneSection && m.workspace.Managed.Key.SharedInstance {
+	if preview.RuntimeSharingField != "" && (instanceSection || (!managed && m.form.SectionID() == sectionInputsID)) {
+		shared, ok := values[preview.RuntimeSharingField].(bool)
+		if ok {
+			request.RuntimeShared = &shared
+		}
+	}
+	if managed && standaloneSection && m.workspace.Managed.TargetsShareInstance {
 		request.InstanceOnly = true
 		request.Ref = m.workspace.InstanceRef
 		request.Ref.Name = m.workspace.Managed.Name
@@ -888,7 +926,7 @@ func (m *Model) saveSetupInputs(values map[string]any, selectedAction ...string)
 			request.ActiveInputGroups = nil
 		}
 		if instanceSection {
-			request.InstanceOnly = m.workspace.Managed.Key.SharedInstance
+			request.InstanceOnly = m.workspace.Managed.TargetsShareInstance
 			request.Ref = m.workspace.InstanceRef
 			request.Ref.Name = m.workspace.Managed.Name
 			selected, _ := values[m.pendingSetupField].([]string)
@@ -944,7 +982,7 @@ func (m *Model) saveSetupInputs(values map[string]any, selectedAction ...string)
 			}
 		}
 		if instanceSection {
-			savedFields = append(savedFields, m.pendingSetupField, m.pendingSetupItemsField)
+			savedFields = append(savedFields, m.pendingSetupField, m.pendingSetupItemsField, preview.RuntimeSharingField)
 		}
 	}
 	if request.Generated != nil && !instanceSection {
@@ -985,6 +1023,9 @@ func (m *Model) saveSetupInputs(values map[string]any, selectedAction ...string)
 		}
 		var attention savedInputsAttention
 		if err == nil || (errors.As(err, &attention) && attention.InputsSaved()) {
+			if request.RuntimeShared != nil {
+				preview.RuntimeShared = *request.RuntimeShared
+			}
 			if request.TableEdits != nil {
 				preview.TableEdits = request.TableEdits
 			}
@@ -1315,8 +1356,8 @@ func (m *Model) applySetupWithReset(values map[string]any, resetInputs []string)
 		matchedExternal := map[string]string{}
 		for _, definition := range preview.MCPDefinitions {
 			for _, profile := range profiles {
-				matchingMCP := profile.Key.MCP == definition.Name || (packageDef.MCP != nil && len(preview.MCPDefinitions) == 1 && profile.Key.MCP == "")
-				if profile.Key.Source != preview.Key.Source || profile.Key.Package != preview.Key.Package || profile.Key.Environment != preview.Key.Environment || profile.Key.Target != preview.Key.Target || !matchingMCP || profile.Ownership == "local" || strings.TrimSpace(profile.URL) == "" {
+				matchingMCP := profile.Key.MCPDefinition == definition.Name
+				if profile.Key.Parent() != preview.Key.Parent() || !matchingMCP || profile.Ownership == "local" || strings.TrimSpace(profile.URL) == "" {
 					continue
 				}
 				matchedExternal[definition.Name] = strings.TrimSpace(profile.URL)
@@ -1444,21 +1485,11 @@ func setupTargetLabel(key state.Key) string {
 	} else if key.Package != "" {
 		parts = append(parts, key.Package)
 	}
-	// Instance references reuse the legacy Target storage slot for identity.
-	// Keep that compatibility detail out of user-facing operation progress.
-	if key.Environment == "" && key.Source != "" && key.Target != "" {
-		parts = append(parts, "Target "+key.Target)
-		return strings.Join(parts, " · ")
+	if key.Instance != "" {
+		parts = append(parts, "Instance "+key.Instance)
 	}
-	if key.Environment != "" || key.Target != "" {
-		environment, target := key.Environment, key.Target
-		if environment == "" {
-			environment = "default environment"
-		}
-		if target == "" {
-			target = "default target"
-		}
-		parts = append(parts, environment+" / "+target)
+	if key.Target != "" {
+		parts = append(parts, "Target "+key.Target)
 	}
 	return strings.Join(parts, " · ")
 }

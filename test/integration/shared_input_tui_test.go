@@ -329,7 +329,11 @@ func TestTUICreatesAndOpensSharedInstanceBeforeFirstTarget(t *testing.T) {
 	for i := 0; i < 5 && cmd != nil; i++ {
 		model, cmd = model.Update(cmd())
 	}
-	answers, err := store.Answers(state.Key{Source: "fixture", Package: "fixture", SharedInstance: true})
+	key, err := store.LocalInstanceKey("fixture", "fixture", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers, err := store.Answers(key)
 	if err != nil || fmt.Sprint(answers["port"]) != "8765" {
 		t.Fatalf("instance settings were not saved before first target: %+v %v\n%s", answers, err, ansi.Strip(model.View().Content))
 	}
@@ -490,4 +494,56 @@ func TestTUIStartsConfiguredRuntimeWithoutAgentAccess(t *testing.T) {
 		model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	t.Fatalf("Runtime section not found:\n%s", ansi.Strip(model.View().Content))
+}
+
+func TestTUIStartsSharedInstanceWithoutTargets(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := catalog.Package{ID: "fixture", Name: "Fixture", Dir: root, Instances: &catalog.Instances{Mapping: "shared"}, Inputs: []catalog.Input{{Name: "port", Type: "integer", Scope: "instance", Default: int64(8765)}}, MCP: &catalog.MCP{Name: "service", Runtime: "docker", Image: "fixture", Transport: "streamable-http", ContainerPort: 8080, HostPortInput: "port", EndpointPath: "/mcp"}}
+	runtime := &integratedRuntime{store: store}
+	svc := app.New(config.Pack{ID: "fixture", Root: root, ProfileRoot: filepath.Join(root, "environments"), Catalog: []catalog.Package{p}}.LegacySource(), store, app.Options{Runtime: runtime})
+	if err := svc.CreateSharedInstance(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	model := tui.New(svc)
+	model, _ = model.Update(model.Init()())
+	model, _ = model.Update(tea.WindowSizeMsg{Width: 140, Height: 45})
+	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	model, cmd := model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("could not open shared instance")
+	}
+	model, _ = model.Update(cmd())
+	model, cmd = model.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	for i := 0; i < 6 && cmd != nil; i++ {
+		model, cmd = model.Update(cmd())
+	}
+	for i := 0; i < 6; i++ {
+		if strings.Contains(ansi.Strip(model.View().Content), "> Run") {
+			break
+		}
+		model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	view := ansi.Strip(model.View().Content)
+	if !strings.Contains(view, "Start service") {
+		t.Fatalf("no start action for empty shared instance:\n%s", view)
+	}
+	model, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	model, cmd = model.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	for i := 0; i < 6 && cmd != nil; i++ {
+		model, cmd = model.Update(cmd())
+	}
+	preview, err := svc.PreviewSharedInstance(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := preview.Key
+	expected.MCPDefinition = "service"
+	if len(runtime.instances) != 1 || runtime.instances[0].Key != expected || runtime.instances[0].Status != "running" {
+		t.Fatalf("empty shared instance did not start its exact runtime: %+v\n%s", runtime.instances, ansi.Strip(model.View().Content))
+	}
 }

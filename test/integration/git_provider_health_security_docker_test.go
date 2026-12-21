@@ -192,7 +192,12 @@ func providerSecurityScenarios(t *testing.T, database *state.Store, issuer *dock
 	// redirect policy determines whether the provider credential is propagated.
 	providerEndpoint := fmt.Sprintf("https://host.docker.internal:%d", providerListener.Addr().(*net.TCPAddr).Port)
 
-	validKey := state.Key{Source: "fixture", Package: "git-provider", Target: "security-" + provider, MCP: provider}
+	owner, err := database.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validKey := state.NewInstanceKey(owner, "fixture", "git-provider", "security-"+provider)
+	validKey.Target, validKey.MCPDefinition = validKey.Instance, provider
 	if err := database.SaveSecretInputs(validKey, map[string]any{inputName: token}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +236,8 @@ func providerSecurityScenarios(t *testing.T, database *state.Store, issuer *dock
 	// A reachable fake API on a non-exact loopback address would authenticate
 	// successfully if the gateway sent it a credential. The public health
 	// result must remain false for this unsafe HTTP endpoint.
-	unsafeKey := state.Key{Source: "fixture", Package: "git-provider", Target: "unsafe-loopback-" + provider, MCP: provider}
+	unsafeKey := state.NewInstanceKey(owner, "fixture", "git-provider", "unsafe-loopback-"+provider)
+	unsafeKey.Target, unsafeKey.MCPDefinition = unsafeKey.Instance, provider
 	if err := database.SaveSecretInputs(unsafeKey, map[string]any{inputName: token}, nil); err != nil {
 		t.Fatal(err)
 	}

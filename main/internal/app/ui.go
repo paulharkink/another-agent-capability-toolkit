@@ -417,9 +417,14 @@ func (s *Service) UIRun(ctx context.Context, action, sourceID, packageID, instan
 }
 
 func (s *Service) uiEnvironment(id string, k state.Key) (agents.Environment, error) {
-	home, e := os.UserHomeDir()
-	if e != nil {
-		return agents.Environment{}, e
+	scope := s.agentScope(id)
+	home := scope.Home
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return agents.Environment{}, err
+		}
 	}
 	kind, _, _ := strings.Cut(id, ":")
 	rows, e := s.Store.Installations()
@@ -454,10 +459,9 @@ func (s *Service) uiEnvironment(id string, k state.Key) (agents.Environment, err
 	for h := range homes {
 		home = h
 	}
-	scope := s.agentScope(id)
 	scope.ID = id
 	scope.Home = home
-	scope.ExplicitHome = filepath.Clean(home) != filepath.Clean(mustUserHome())
+	scope.ExplicitHome = scope.ExplicitHome || filepath.Clean(home) != filepath.Clean(mustUserHome())
 	for _, r := range matching {
 		if r.Component == "mcp" && r.Destination != "" {
 			scope.ConfigPathOverride = r.Destination

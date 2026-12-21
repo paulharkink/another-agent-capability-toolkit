@@ -245,6 +245,12 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			return 2
 		}
 	}
+	if !(migrating && f.dryrun) {
+		if err := migrateInstanceIdentities(ctx, store, src, bundle, errOut); err != nil {
+			fmt.Fprintln(errOut, "Cannot migrate Capability Instance identities:", err)
+			return 1
+		}
+	}
 	if migrating {
 		return runMigration(ctx, src, store, f.apply, f.json, out, errOut)
 	}

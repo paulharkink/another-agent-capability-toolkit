@@ -36,10 +36,6 @@ func (s *Service) UIConfigureRegistrations(ctx context.Context, q viewmodel.Regi
 		}
 		return result, fmt.Errorf("cannot configure this capability without its Capability Pack catalog; locate the pack directory first: %w", err)
 	}
-	q.Key, err = profileService.Store.ResolveProfileKey(q.Ref.PackID, q.Ref.CapabilityID, q.Ref.Name)
-	if err != nil {
-		return viewmodel.OperationResult{}, err
-	}
 	hasRemoval := len(q.RemoveAgentIDs) > 0 || len(q.RemoveRegistrations) > 0
 	if len(q.AgentIDs) > 0 && hasRemoval {
 		return viewmodel.OperationResult{}, errors.New("choose Save desired agent registrations or Remove selected registrations, not both")
@@ -47,6 +43,11 @@ func (s *Service) UIConfigureRegistrations(ctx context.Context, q viewmodel.Regi
 	if len(q.RemoveAgentIDs) > 0 && len(q.RemoveRegistrations) > 0 {
 		return viewmodel.OperationResult{}, errors.New("mix exact registration identities or legacy agent IDs in a removal request, not both")
 	}
+	q.Key, _, err = profileService.resolveRegistrationKey(ctx, q.Ref, q.Key, hasRemoval)
+	if err != nil {
+		return viewmodel.OperationResult{}, err
+	}
+	q.Ref.InstanceID = q.Key.InstanceID
 	source, sourceErr := s.forSource(q.Key.Source)
 	if sourceErr != nil {
 		result := viewmodel.OperationResult{}
@@ -124,7 +125,7 @@ func registrationOperationTarget(key state.Key) string {
 	if key.Target != "" {
 		return key.Target
 	}
-	return key.Package
+	return key.Instance
 }
 
 func (s *Service) preservedUIRegistrations(key state.Key, requestedIDs []string) ([]agents.Environment, error) {

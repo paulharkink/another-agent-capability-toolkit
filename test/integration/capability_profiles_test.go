@@ -29,6 +29,22 @@ type integratedRuntime struct {
 	instances []mcp.Instance
 }
 
+func fixtureTargetKey(t *testing.T, store *state.Store, pack, capability, target string) state.Key {
+	t.Helper()
+	key, err := store.ResolveInstanceKey(pack, capability, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func fixtureRuntimeKey(t *testing.T, store *state.Store, pack, capability, target, definition string) state.Key {
+	t.Helper()
+	key := fixtureTargetKey(t, store, pack, capability, target)
+	key.MCPDefinition = definition
+	return key
+}
+
 type rotatingRuntime struct {
 	store     *state.Store
 	instances []mcp.Instance
@@ -520,7 +536,7 @@ func browserLoginTUIWorkspaceWithBackend(t *testing.T, authenticateCommand strin
 		}
 		return "", fmt.Errorf("not installed")
 	}}
-	runtime := &rotatingRuntime{store: store, instances: []mcp.Instance{{Key: state.Key{Source: pack.ID, Package: "company-guidance", Target: "ota"}, ID: "synthetic-runtime", Name: "reference-api", Status: "running", Ownership: "local", URL: "http://127.0.0.1:18871/mcp"}}}
+	runtime := &rotatingRuntime{store: store, instances: []mcp.Instance{{Key: fixtureRuntimeKey(t, store, pack.ID, "company-guidance", "ota", "reference-api"), ID: "synthetic-runtime", Name: "reference-api", Status: "running", Ownership: "local", URL: "http://127.0.0.1:18871/mcp"}}}
 	svc := app.New(pack.LegacySource(), store, app.Options{Runtime: runtime, DiscoveryProbe: &probe, AgentScopes: map[string]agents.Scope{"opencode": {ID: "opencode", Home: home, ExplicitHome: true}}})
 	if _, err := svc.ApplyInstance(context.Background(), app.InstanceRequest{Ref: config.InstanceRef{PackID: pack.ID, CapabilityID: "company-guidance", Name: "ota"}, DestinationIDs: []string{"opencode"}, ItemIDs: []string{"set:reference"}, Inputs: map[string]any{"project": "example-project", "enabled": false, "browser_volume": "aact-login-fixture"}}); err != nil {
 		t.Fatalf("prepare an installed running instance for the TUI login action: %v", err)
@@ -673,7 +689,7 @@ func TestUpgradeUsesNewBundledPackageForRememberedPack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := state.Key{Source: "bundled-fixture", Package: "fixture", Target: "one"}
+	key := fixtureTargetKey(t, store, "bundled-fixture", "fixture", "one")
 	if err = store.RecordInstance(state.InstanceRecord{Key: key, Name: "one", Local: true}); err != nil {
 		t.Fatal(err)
 	}

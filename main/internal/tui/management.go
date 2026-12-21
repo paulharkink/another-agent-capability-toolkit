@@ -124,14 +124,14 @@ func (m *Model) agentRegistrations(id string) []string {
 		for _, p := range m.instanceSnapshot.Profiles {
 			for _, registered := range p.RegisteredAgents {
 				if registered == id {
-					seen[p.Key.Source+" / "+p.Key.Package+" / "+p.Key.Environment+" / "+p.Key.Target] = true
+					seen[p.Key.Source+" / "+p.Key.Package+" / "+p.Key.Instance] = true
 				}
 			}
 		}
 	}
 	for _, installed := range m.inventory {
 		if installed.Component == "mcp" && installed.AgentID == id {
-			seen[installed.Key.Source+" / "+installed.Key.Package+" / "+installed.Key.Environment+" / "+installed.Key.Target] = true
+			seen[installed.Key.Source+" / "+installed.Key.Package+" / "+installed.Key.Instance] = true
 		}
 	}
 	rows := make([]string, 0, len(seen))
@@ -180,14 +180,11 @@ func (m *Model) environmentEntries() []environmentEntry {
 	byName := map[string]map[string]bool{}
 	if m.instanceSnapshot != nil {
 		for _, p := range m.instanceSnapshot.Profiles {
-			if p.Key.Environment == "" {
-				continue
-			}
-			key := p.Key.Source + "\x00" + p.Key.Environment
+			key := p.Key.Source
 			if byName[key] == nil {
 				byName[key] = map[string]bool{}
 			}
-			byName[key][p.Key.Package+" / "+p.Key.Target+" · Saved instance"] = true
+			byName[key][p.Key.Package+" / "+p.Key.Instance+" · Saved instance"] = true
 		}
 	}
 	names := make([]string, 0, len(byName))
@@ -201,8 +198,7 @@ func (m *Model) environmentEntries() []environmentEntry {
 			targets = append(targets, target)
 		}
 		sort.Strings(targets)
-		packID, environment, _ := strings.Cut(name, "\x00")
-		entries = append(entries, environmentEntry{Name: "Saved · Pack: " + packID + " · Environment: " + environment, Targets: targets})
+		entries = append(entries, environmentEntry{Name: "Saved · Pack: " + name, Targets: targets})
 	}
 	return entries
 }

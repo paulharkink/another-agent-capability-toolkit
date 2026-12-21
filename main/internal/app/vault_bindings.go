@@ -88,7 +88,7 @@ func (s *Service) refreshRunningVaultAccess(ctx context.Context, p catalog.Packa
 
 func (s *Service) snapshotVaultBindings(p catalog.Package, key state.Key) (map[state.Key]map[string]state.VaultInputBinding, error) {
 	keys := []state.Key{key}
-	if p.InstanceMapping() == "shared" && !key.SharedInstance {
+	if p.InstanceMapping() == "shared" && key.Target != "" {
 		keys = append(keys, sharedInputKey(key))
 	}
 	snapshot := make(map[state.Key]map[string]state.VaultInputBinding, len(keys))
@@ -127,7 +127,7 @@ func (s *Service) vaultBindingsChanged(snapshot map[state.Key]map[string]state.V
 // an instance. Existing decisions remain attached to that instance.
 func (s *Service) ensurePrivateVaultBindings(key state.Key, p catalog.Package, choices ...map[string]viewmodel.SharedInputApproval) error {
 	keys := []state.Key{key}
-	if p.InstanceMapping() == "shared" && !key.SharedInstance {
+	if p.InstanceMapping() == "shared" && key.Target != "" {
 		keys = append(keys, sharedInputKey(key))
 	}
 	for _, current := range keys {
@@ -156,7 +156,7 @@ func resolveVaultInputBindings(key state.Key, p catalog.Package, bindings map[st
 	}
 	groups := map[string][]sharedInput{}
 	for _, input := range p.Inputs {
-		if p.InstanceMapping() == "shared" && (input.Scope == "instance") != key.SharedInstance {
+		if p.InstanceMapping() == "shared" && (input.Scope == "instance") != (key.Target == "") {
 			continue
 		}
 		previous, exists := bindings[input.Name]
@@ -169,8 +169,8 @@ func resolveVaultInputBindings(key state.Key, p catalog.Package, bindings map[st
 		}
 		packMapping := input.PrivateVaultFallback != nil
 		name := key.Target
-		if key.SharedInstance {
-			name = p.ID
+		if key.Target == "" {
+			name = key.Instance
 		}
 		if input.Shared {
 			privatePath, err := config.ResolveVaultInputPath(p.ID, name, input, true, false)

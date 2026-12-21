@@ -22,7 +22,7 @@ var unsavedExitChoices = []string{"Apply changes", "Discard changes", "Keep edit
 
 func (m *Model) newUnsavedExit(reason string) *unsavedExitState {
 	state := &unsavedExitState{reason: reason, selected: 2}
-	state.saveInputsOnly = m.workspace != nil && m.workspace.Active && m.pendingSetup != nil && (m.workspace.SectionID == sectionInputsID || m.workspace.TableDirty)
+	state.saveInputsOnly = m.workspace != nil && m.workspace.Active && m.pendingSetup != nil && (isInputSection(m.workspace.SectionID) || m.workspace.TableDirty)
 	return state
 }
 

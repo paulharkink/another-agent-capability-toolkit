@@ -93,6 +93,7 @@ type PluginRequest struct {
 	StagedDir             string
 	MarketplaceConfigured bool
 	Existing              *state.Installation
+	ExistingMarketplace   *state.Installation
 }
 
 // PluginInstallResult reports the installed plugin separately from any

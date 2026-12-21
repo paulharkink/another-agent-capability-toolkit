@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"path/filepath"
 	"strings"
 	"time"
@@ -10,7 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/config"
+	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/agents"
 	"github.com/paulharkink/another-agent-capability-toolkit/main/internal/viewmodel"
 )
 
@@ -334,7 +333,7 @@ func (m *Model) applyRegistrationOverlay() tea.Cmd {
 		r.Message = "Select an MCP transport before applying registrations."
 		return nil
 	}
-	request := viewmodel.RegistrationRequest{Ref: config.InstanceRef{PackID: r.Instance.Key.Source, CapabilityID: r.Instance.Key.Package, Name: r.Instance.Key.Target}, Key: r.Instance.Key, URL: r.Instance.URL, Transport: r.Transport}
+	request := viewmodel.RegistrationRequest{Ref: instanceRefForKey(r.Instance.Key), Key: r.Instance.Key, URL: r.Instance.URL, Transport: r.Transport}
 	if r.Instance.Configuration != nil {
 		request.Ref = r.Instance.Configuration.Ref
 	}

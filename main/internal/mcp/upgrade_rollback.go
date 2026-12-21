@@ -12,8 +12,7 @@ import (
 
 // A stopped container loses its tmpfs handoff. Reissue and deliver a scoped
 // daemon credential when restoring the exact previous container.
-func (r *Runtime) restoreUpgradeHandoff(ctx context.Context, key state.Key, spec RunSpec, previous dockerInfo, label string) (err error) {
-	namespace := previous.Config.Labels["aact.vault_namespace"]
+func (r *Runtime) restoreUpgradeHandoff(ctx context.Context, key state.Key, spec RunSpec, previous dockerInfo, label, namespace string) (err error) {
 	if namespace == "" {
 		return nil
 	}

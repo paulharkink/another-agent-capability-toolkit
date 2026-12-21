@@ -46,15 +46,11 @@ func (s *Service) RestartRunningAfterUpgrade(ctx context.Context, captured []mcp
 				return err
 			}
 			request := instanceRequestForStateKey(original.Key)
-			request.InstanceOnly = original.Key.SharedInstance
 			pkg, _, key, err := svc.loadRequestedInstance(ctx, request)
 			if err != nil {
 				return err
 			}
 			mcpName := original.Key.MCPDefinition
-			if mcpName == "" {
-				mcpName = original.Key.MCP
-			}
 			definition, err := selectMCPProfile(pkg, mcpName)
 			if err != nil {
 				return err

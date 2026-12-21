@@ -29,10 +29,19 @@ func runningMCPsBeforeUpgrade(ctx context.Context) ([]mcp.Instance, string, erro
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err = store.InstallationID(); errors.Is(err, os.ErrNotExist) {
+	owner, err := store.InstallationID()
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, store.Root(), nil
 	} else if err != nil {
 		return nil, "", err
+	}
+	migrated, err := store.IdentitiesMigrated()
+	if err != nil {
+		return nil, store.Root(), err
+	}
+	if !migrated {
+		running, err := captureBeforeIdentityMigration(ctx, store, owner)
+		return running, store.Root(), err
 	}
 	list, err := mcp.NewDockerRuntime(store).List(ctx)
 	if err != nil {
@@ -92,7 +101,11 @@ func restartMCPsUsingInstalledRelease(ctx context.Context, exe, root string, pas
 }
 
 func runUpgradeRunningMCPs(ctx context.Context, in io.Reader, out io.Writer) error {
-	var request upgradeRuntimeRequest
+	var request struct {
+		StateRoot string            `json:"state_root"`
+		Password  []byte            `json:"password"`
+		Instances []json.RawMessage `json:"instances"`
+	}
 	if err := json.NewDecoder(io.LimitReader(in, 4<<20)).Decode(&request); err != nil {
 		return fmt.Errorf("read MCP upgrade request: %w", err)
 	}
@@ -103,9 +116,6 @@ func runUpgradeRunningMCPs(ctx context.Context, in io.Reader, out io.Writer) err
 	store, err := state.Open(request.StateRoot)
 	if err != nil {
 		return err
-	}
-	if err = initializeSharedVaultWithPassword(store, store.Root(), request.Password, false); err != nil {
-		return fmt.Errorf("unlock vault for MCP upgrade: %w", err)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -118,8 +128,18 @@ func runUpgradeRunningMCPs(ctx context.Context, in io.Reader, out io.Writer) err
 		// Pack has disappeared. Resolve each captured instance independently.
 		source = config.Source{}
 	}
+	if err = migrateInstanceIdentities(ctx, store, source, bundle, out); err != nil {
+		return err
+	}
+	captured, err := decodeUpgradeCapture(store, request.Instances)
+	if err != nil {
+		return err
+	}
+	if err = initializeSharedVaultWithPassword(store, store.Root(), request.Password, false); err != nil {
+		return fmt.Errorf("unlock vault for MCP upgrade: %w", err)
+	}
 	service := app.New(source, store, appOptions(out, bundle, false))
-	return service.RestartRunningAfterUpgrade(ctx, request.Instances, func(i mcp.Instance, err error) {
+	return service.RestartRunningAfterUpgrade(ctx, captured, func(i mcp.Instance, err error) {
 		var attention *app.RuntimeUpgradeAttention
 		if errors.As(err, &attention) {
 			fmt.Fprintf(out, "Updated MCP %s, but %v\n", i.Name, attention)

@@ -33,7 +33,8 @@ func TestVaultBackedStartPullsMissingImage(t *testing.T) {
 			dir := t.TempDir()
 			script := `#!/bin/sh
 case "$1" in
- inspect) if [ -f "$FIXTURE_CONTAINER" ]; then echo '[{"Id":"fixture-id","Name":"/aact-fixture","Config":{"Labels":{"aact.source":"fixture","aact.package":"git-provider","aact.target":"test","aact.url":"http://127.0.0.1:18772/mcp"}},"State":{"Running":true,"Status":"running"}}]'; exit 0; fi; echo "Error: No such object: $2" >&2; exit 1 ;;
+ inspect) if [ -f "$FIXTURE_CONTAINER" ]; then echo '[{"Id":"fixture-id","Name":"/aact-fixture","Config":{"Labels":{"aact.managed":"1","aact.metadata_version":"2","aact.runtime_shared":"0","aact.owner":"'"$FIXTURE_OWNER"'","aact.instance_id":"'"$FIXTURE_INSTANCE_ID"'","aact.instance_name":"test","aact.mcp_definition":"git-provider","aact.source":"fixture","aact.package":"git-provider","aact.target":"test","aact.url":"http://127.0.0.1:18772/mcp"}},"State":{"Running":true,"Status":"running"}}]'; exit 0; fi; echo "Error: No such object: $2" >&2; exit 1 ;;
+ ps) if [ -f "$FIXTURE_CONTAINER" ]; then echo fixture-id; fi; exit 0 ;;
  image) if [ -f "$FIXTURE_IMAGE" ]; then echo ` + runtime.GOARCH + `; exit 0; fi; echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
  pull) if [ "$FIXTURE_DENY" = yes ]; then echo "fixture registry denied pull" >&2; exit 1; fi; touch "$FIXTURE_IMAGE"; exit 0 ;;
  run) touch "$FIXTURE_CONTAINER"; echo fixture-id; exit 0 ;;
@@ -71,10 +72,18 @@ exit 1
 			if err != nil {
 				t.Fatal(err)
 			}
+			owner, err := store.InstallationID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := state.NewInstanceKey(owner, "fixture", "git-provider", "test")
+			key.Target, key.MCPDefinition = "test", "git-provider"
+			t.Setenv("FIXTURE_OWNER", owner)
+			t.Setenv("FIXTURE_INSTANCE_ID", key.InstanceID)
 			handoff := &vault.ContainerHandoff{APIAddress: "https://localhost:1234", Certificate: "fixture", Token: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}
 			manager := mcp.NewDockerRuntime(store)
 			manager.SkipHealth = true
-			started, err := manager.Start(context.Background(), state.Key{Source: "fixture", Package: "git-provider", Target: "test"}, mcp.RunSpec{Image: "example.invalid/fixture:v1", Host: "127.0.0.1", HostPort: 18772, ContainerPort: 8765, VaultHandoff: handoff})
+			started, err := manager.Start(context.Background(), key, mcp.RunSpec{Image: "example.invalid/fixture:v1", Host: "127.0.0.1", HostPort: 18772, ContainerPort: 8765, VaultHandoff: handoff})
 			if tc.want == "" {
 				if err != nil || started.Status != "running" {
 					t.Fatalf("start = %+v, %v; want running instance", started, err)

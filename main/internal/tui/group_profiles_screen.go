@@ -203,7 +203,9 @@ func (m *Model) openGroupProfileEditor(existing *viewmodel.GroupProfile) {
 	m.form = forms.NewForm(m.ctx, []catalog.Input{{Name: "name", Label: "Profile name", Type: "string", Required: true}, {Name: "members", Label: "Targets", Type: "multichoice", Options: choices}}, map[string]any{"name": name, "members": selected})
 	m.form.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
 }
-func encodeGroupMember(ref config.InstanceRef) string { return ref.CapabilityID + "|||" + ref.Name }
+func encodeGroupMember(ref config.InstanceRef) string {
+	return ref.PackID + "|||" + ref.CapabilityID + "|||" + ref.InstanceID + "|||" + ref.Name
+}
 
 func (m *Model) saveGroupProfile(values map[string]any) tea.Cmd {
 	backend, ok := m.backend.(groupProfilesBackend)

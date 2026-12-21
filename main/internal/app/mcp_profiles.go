@@ -32,20 +32,9 @@ func selectMCPProfile(p catalog.Package, name string) (catalog.MCP, error) {
 
 func mcpDefinitionKey(base state.Key, p catalog.Package, profile catalog.MCP) state.Key {
 	if p.InstanceMapping() == "shared" {
-		base.Environment = ""
 		base.Target = ""
-		base.SharedInstance = true
 	}
-	if p.MCP != nil && len(p.MCPs) == 0 {
-		return base
-	}
-	profileSemantics := profile.EnabledInput != "" || profile.TokenInput != "" || profile.TokenFileInput != "" || profile.TokenEnvInput != "" || profile.TokenHeader != "" || profile.TokenAuthModeInput != "" || profile.TokenUsernameInput != "" || profile.TokenContainerEnv != "" || profile.ExternalURL != "" || len(profile.Args) > 0 || len(profile.EnvInputs) > 0 || len(profile.SecretEnvInputs) > 0
-	if profileSemantics {
-		base.MCPDefinition = profile.Name
-	} else {
-		// Existing [[mcps]] declarations use the original MCP child key.
-		base.MCP = profile.Name
-	}
+	base.MCPDefinition = profile.Name
 	return base
 }
 
@@ -136,17 +125,6 @@ func validateAgentRegistrationCredentialSafety(profile catalog.MCP) error {
 		return nil
 	}
 	return errors.New("cannot store provider credentials in agent MCP configuration; secret-aware vault gateway integration is pending")
-}
-
-func profileRegistrationName(profile catalog.MCP, key state.Key, values map[string]any) string {
-	// Kept as a separate helper so package authors can choose a stable readable
-	// registration name without exposing internal state hashes in agent configs.
-	if profile.RegistrationNameInput != "" {
-		if value, ok := values[profile.RegistrationNameInput].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return registrationName(key)
 }
 
 func hasMCPAction(p catalog.Package, action string) bool {

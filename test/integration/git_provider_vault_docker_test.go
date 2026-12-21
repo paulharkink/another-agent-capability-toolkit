@@ -78,7 +78,12 @@ func TestDockerVaultBackedGitHubGatewayIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	database.SetSecretBackend(vaultStore)
-	parentKey := state.Key{Source: "fixture-pack", Package: "git-provider", Target: "docker-gateway-integration"}
+	owner, err := database.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentKey := state.NewInstanceKey(owner, "fixture-pack", "git-provider", "docker-gateway-integration")
+	parentKey.Target = "docker-gateway-integration"
 	if err := database.SaveVaultInputBindings(parentKey, map[string]state.VaultInputBinding{"github_token": {Path: "git-provider/custom/provider_token"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +168,7 @@ ENTRYPOINT ["/usr/local/bin/git-mcp-wrapper"]
 	hostPort := portListener.Addr().(*net.TCPAddr).Port
 	_ = portListener.Close()
 	key := parentKey
-	key.MCP = "github"
+	key.MCPDefinition = "github"
 	runtimeManager := mcp.NewDockerRuntime(database)
 	runtimeManager.VaultTokenIssuer = issuer
 	runtimeManager.VaultHandoffHelperPath = helperBinary

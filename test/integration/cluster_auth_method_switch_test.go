@@ -97,10 +97,11 @@ func TestClusterAuthenticationUsesSelectedSavedMethod(t *testing.T) {
 		if err != nil || string(actual) != step.method {
 			t.Fatalf("selected %s, action received %q (%v)", step.method, actual, err)
 		}
-		key, err := store.ResolveInstanceKey(ref.PackID, ref.CapabilityID, ref.Name)
+		key, err := store.LocalInstanceKey(ref.PackID, ref.CapabilityID, ref.Name)
 		if err != nil {
 			t.Fatal(err)
 		}
+		key.Target = ref.Name
 		fields, err := secret.EntryFields(vault.ClusterInspectorCredentialEntry(key.Target))
 		credential, found := fields[vault.ClusterInspectorCredentialField].(string)
 		if err != nil || !found {

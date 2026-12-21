@@ -84,8 +84,13 @@ first upgrade from an older AACT controller and recovery guidance.
 The terminal home has a Capabilities pane and a related MCP profiles pane.
 Use Tab or the arrow keys to change panes, Up/Down to select, Enter for item
 Actions, and `m` for the Main menu. Mouse clicks and scrolling work in
-terminals that report mouse events. An MCP started by another AACT installation
-can be observed and registered with agents here without claiming its runtime.
+terminals that report mouse events. In an instance's settings, enable **Allow
+other AACT installations to use this instance** to make its running MCPs
+available for registration by other installations using the same Docker engine.
+Only its owner can change its inputs or manage its containers. New instances
+start with sharing disabled; existing instances keep their previous sharing
+behavior when upgraded. Saved sharing settings take effect on runtime start or
+replacement.
 The Environments menu browses target TOML from the current checkout and opens
 setup with the chosen target; Settings can choose default named MCP agents for
 future installs. Profile Actions can check a connection and view recent logs
