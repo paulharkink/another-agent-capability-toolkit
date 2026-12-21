@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -40,8 +43,30 @@ func TestDockerInventorySurvivesConcurrentContainerRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, diagnostic := range []string{"Error: No such object: removed", "Error: daemon unavailable"} {
-		t.Run(diagnostic, func(t *testing.T) {
+	// Generate an actual process exit error and wrap it exactly as the native
+	// executor wraps a failed Docker command on Windows.
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	processErr := exec.CommandContext(t.Context(), executable, "-test.aact-invalid-fixture-flag").Run()
+	var exitErr *exec.ExitError
+	if !errors.As(processErr, &exitErr) {
+		t.Fatalf("expected a native process exit error, got %v", processErr)
+	}
+	windowsExit := fmt.Errorf("command docker.exe failed: %w", processErr)
+	for _, test := range []struct {
+		name, diagnostic string
+		exitErr          error
+		removed          bool
+	}{
+		{"container removed", "Error: No such object: removed", errors.New("exit status 1"), true},
+		{"Windows container removed", "error: no such object: removed\r\n", windowsExit, true},
+		{"Windows serialized exit status", "Error: No such container: removed", errors.New("command docker.exe failed: exit status 1"), true},
+		{"daemon unavailable", "Error: daemon unavailable", windowsExit, false},
+		{"mixed diagnostics", "Error: No such object: removed\r\nError: daemon unavailable", windowsExit, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			runtime := mcp.NewDockerRuntime(store)
 			runtime.Executor = dockerInventoryFixture(func(args []string, stderr func([]byte)) ([]byte, error) {
 				if args[1] == "ps" {
@@ -50,15 +75,15 @@ func TestDockerInventorySurvivesConcurrentContainerRemoval(t *testing.T) {
 				if args[1] == "inspect" && args[2] == "live" {
 					return live, nil
 				}
-				stderr([]byte(diagnostic))
-				return nil, errors.New("exit status 1")
+				stderr([]byte(test.diagnostic))
+				return nil, test.exitErr
 			})
 			items, err := runtime.List(t.Context())
-			if strings.Contains(diagnostic, "No such object") {
+			if test.removed {
 				if err != nil || len(items) != 1 || items[0].ID != "live" || items[0].Key != key {
 					t.Fatalf("remaining running container must still be observed: %v, %v", items, err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), diagnostic) {
+			} else if err == nil || !strings.Contains(err.Error(), test.diagnostic) {
 				t.Fatalf("Docker inventory failure must be reported: %v", err)
 			}
 		})

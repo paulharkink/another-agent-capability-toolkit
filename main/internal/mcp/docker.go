@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -479,17 +480,25 @@ func isExpectedDockerNotFound(exitErr error, diagnostics []byte) bool {
 	if exitErr == nil {
 		return false
 	}
-	message := strings.TrimSpace(exitErr.Error())
-	statusText, hasStatus := strings.CutPrefix(message, "exit status ")
-	if strings.HasPrefix(message, "command docker failed: ") {
-		statusText, hasStatus = strings.CutPrefix(strings.TrimPrefix(message, "command docker failed: "), "exit status ")
-	}
-	if !hasStatus {
-		return false
-	}
-	status, err := strconv.Atoi(statusText)
-	if err != nil || status < 1 {
-		return false
+	var commandExit *exec.ExitError
+	if errors.As(exitErr, &commandExit) {
+		if commandExit.ExitCode() < 1 {
+			return false
+		}
+	} else {
+		// Executors can also return an exit-status diagnostic directly.
+		// The native executor preserves exec.ExitError through its wrapper.
+		message := strings.TrimSpace(exitErr.Error())
+		message = strings.TrimPrefix(message, "command docker failed: ")
+		message = strings.TrimPrefix(message, "command docker.exe failed: ")
+		statusText, hasStatus := strings.CutPrefix(message, "exit status ")
+		if !hasStatus {
+			return false
+		}
+		status, err := strconv.Atoi(statusText)
+		if err != nil || status < 1 {
+			return false
+		}
 	}
 	lines := strings.Split(strings.ReplaceAll(string(diagnostics), "\r\n", "\n"), "\n")
 	matched := 0
